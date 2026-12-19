@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -106,6 +106,28 @@ pub fn visible() -> HashSet<Id> {
   all().into_iter().collect()
 }
 
+/// The windows that were there when a demo began, seen or not.
+static BEFORE: OnceLock<HashSet<Id>> = OnceLock::new();
+
+/// For demos: from now on only windows that open later, on the orb's screen, count as open. So a demo can't close, move
+/// or name anything that belongs to the person at the computer.
+pub fn only_new() {
+  unsafe extern "system" fn add(w: HWND, out: LPARAM) -> BOOL {
+    // SAFETY: `out` is the set below, alive for the whole enumeration.
+    unsafe { &mut *(out.0 as *mut HashSet<Id>) }.insert(w.0 as Id);
+    true.into()
+  }
+  let mut there: HashSet<Id> = HashSet::new();
+  let _ = unsafe { EnumWindows(Some(add), LPARAM(&raw mut there as isize)) };
+  let _ = BEFORE.set(there);
+}
+
+fn in_play(w: Id) -> bool {
+  BEFORE.get().is_none_or(|before| {
+    !before.contains(&w) && monitor_of(w).0 as isize == HOME.load(Ordering::Relaxed)
+  })
+}
+
 /// The windows a person would say are open, with their names, front first; not this program's own.
 pub fn open() -> Vec<(Id, String)> {
   let me = unsafe { GetCurrentProcessId() };
@@ -119,7 +141,7 @@ pub fn open() -> Vec<(Id, String)> {
   };
   all()
     .into_iter()
-    .filter(counts)
+    .filter(|w| counts(w) && in_play(*w))
     .map(|w| (w, label(w)))
     .collect()
 }

@@ -32,7 +32,7 @@ Run all the checks before a commit. `clips` needs the GPU; compare its score bef
 | `draw.rs` | drawings |
 | `app.rs` | the windows, the tray and the commands the pages use |
 
-The pages are in `src/routes`: `orb` (the core and its label), `sheet` (drawings over the screen), `settings` and `setup`. The art and the scripts that make the icon and the sprite sheet are in `tools/art`.
+The pages are in `src/routes`: `orb` (the turbine and its label; how it moves is in `src/lib/turbine.ts`), `sheet` (drawings over the screen), `settings` and `setup`. The art and the scripts that make the icon and the turbine (Blender) are in `tools/art`.
 
 `cargo run --example hands -- "open paint" "left paint"` does actions for real and times them, then undoes them. It moves the windows and the keyboard of whoever is at the PC.
 

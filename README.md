@@ -1,4 +1,4 @@
-<img src="docs/banner.webp" alt="Nosedive. Talk to your PC, it acts as you finish.">
+<img src="docs/banner.webp" alt="Nosedive, voice control for Windows that runs on your own PC.">
 
 # Nosedive
 
@@ -19,7 +19,7 @@ Everything runs on your own graphics card. [Qwen4-35B-A3B](https://huggingface.c
 | "Put this on the left", "Make Spotify bigger", "Minimize Discord" | moves the window |
 | "Which of these is the cheapest?", "Circle the settings button" | looks at your screen, puts a ring around it and tells you |
 | "Open the green one" | looks at your screen and clicks it |
-| "What's 15 percent off 89?" | shows the answer beside the core |
+| "What's 15 percent off 89?" | shows the answer beside the turbine |
 | "Turn it down", "Pause", "Next song" | volume and media keys |
 | "I need to do some sums" | works out that you want the calculator |
 | "Open Word, no, Excel" | opens Excel |
@@ -30,7 +30,7 @@ It never presses Enter, and it won't send, delete or buy anything. Closing a win
 ## Talking
 
 - **Push-to-talk** is the default. Hold Right Ctrl while you talk. The microphone only records while you hold it.
-- **Your own keys.** Click the dots under the core, or pick Settings in the tray menu. Click a box and press the keys you want. Mouse buttons and combinations work too.
+- **Your own keys.** Click the dots under the turbine, or pick Settings in the tray menu. Click a box and press the keys you want. Mouse buttons and combinations work too.
 - **Hands-free** is an experiment, and you can switch it on in the settings. The microphone stays on, and a small trained part judges from your voice whether you're done or just thinking. Sometimes it acts too early, then corrects itself when you go on.
 - Ctrl+Shift+Space turns it on and off. Pressing Esc twice turns it off as well.
 

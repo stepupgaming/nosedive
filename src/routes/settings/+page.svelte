@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
-  import core from "#lib/assets/core.png";
+  import core from "#lib/assets/core.webp";
 
   interface Settings {
     hands_free: boolean;
@@ -62,7 +62,7 @@
     <img src={core} alt="" width="52" height="52">
     <div>
       <h1>Nosedive</h1>
-      <p>Talk to your PC. It acts as you finish.</p>
+      <p>Voice control for Windows that runs on your own PC.</p>
     </div>
   </header>
 

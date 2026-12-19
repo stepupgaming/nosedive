@@ -173,14 +173,14 @@ impl Report for Shown {
 
   fn level(&self, level: f32) {
     let mut at = self.level_at.lock().unwrap_or_else(PoisonError::into_inner);
-    if at.elapsed() >= Duration::from_millis(50) {
+    if at.elapsed() >= Duration::from_millis(30) {
       *at = Instant::now();
       let _ = self.app.emit_to("orb", "level", level);
     }
   }
 
   fn log(&self, e: Value) {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || std::env::var_os("NOSEDIVE_SOUND").is_some() {
       eprintln!("{} {e}", now());
     }
     let last = |key: &str| {
@@ -492,7 +492,7 @@ impl Control {
 }
 
 /// For demos: the WAV file that NOSEDIVE_SOUND names plays in place of the microphone, and NOSEDIVE_HOLDS says when the
-/// talk key is held, in seconds ("1.5-4, 9-11").
+/// talk key is held, in seconds ("1.5-4, 9-11"). Windows that were already open are then left alone.
 fn script() -> Result<Option<Script>, String> {
   let Ok(file) = std::env::var("NOSEDIVE_SOUND") else {
     return Ok(None);
@@ -536,6 +536,9 @@ fn work(
   start: &Receiver<()>,
   running: &Mutex<Option<Arc<Engine>>>,
 ) -> Result<(), String> {
+  if std::env::var_os("NOSEDIVE_SOUND").is_some() {
+    win::only_new();
+  }
   shown.set("loading", "Loading Qwen4");
   let engine = Arc::new(Engine::start(&shown.keys.config)?);
   *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(engine.clone());

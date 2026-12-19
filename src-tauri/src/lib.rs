@@ -1,4 +1,4 @@
-//! Nosedive: talk to the computer, and Qwen4 acts as you finish speaking. It hears the sound itself, through Basalt.
+//! Nosedive: voice control for Windows. Qwen4 hears the sound itself, through Basalt on this PC.
 
 pub mod actions;
 mod app;

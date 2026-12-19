@@ -15,8 +15,8 @@ use crate::engine::{Engine, Input, Result};
 use crate::prompt::LOOK;
 use crate::win::{self, Area};
 
-const WIDTH: u32 = 960;
-const MOST: u32 = 120; // tokens
+const WIDTH: u32 = 1280;
+const MOST: u32 = 240; // tokens
 
 /// Something to draw around, in thousandths of the screen.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -142,6 +142,7 @@ impl Looker {
     let mut found = Found::default();
     let mut read = 0;
     let mut take = |text: &str, whole: bool| {
+      let text = text.replace("say\n", "say "); // now and then the answer comes a line late
       let lines: Vec<&str> = text.lines().collect();
       let ready = lines.len() - usize::from(!whole && !text.ends_with('\n') && !lines.is_empty());
       for line in lines.iter().take(ready).skip(read) {

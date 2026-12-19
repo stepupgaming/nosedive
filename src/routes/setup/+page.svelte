@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
-  import core from "#lib/assets/core.png";
+  import core from "#lib/assets/core.webp";
 
   interface Folder {
     free: number | null;

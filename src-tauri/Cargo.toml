@@ -1,7 +1,7 @@
 [package]
 name = "nosedive"
 version = "0.1.0"
-description = "Talk to your PC. It acts as you finish."
+description = "Voice control for Windows that runs on your own PC."
 authors = ["stepupgaming"]
 edition = "2021"
 
