@@ -1,8 +1,10 @@
 //! Qwen4 with its ear, through Basalt's web API: sound goes in as it arrives, and text or actions come out.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +15,13 @@ pub type Result<T> = std::result::Result<T, String>;
 /// `nosedive.json`
 #[derive(Deserialize, Clone, Debug)]
 pub struct Config {
+  #[serde(default)]
   pub basalt: PathBuf,
+  #[serde(default)]
   pub model: PathBuf,
+  /// the ear's own file, for a model file without one
+  #[serde(default)]
+  pub audio: Option<PathBuf>,
   #[serde(default = "default_port")]
   pub port: u16,
   /// opens web pages instead of the default browser: the program, then anything it needs to be told
@@ -59,40 +66,88 @@ fn default_port() -> u16 {
 }
 
 impl Config {
-  /// `nosedive.json` from the folder the program is in or started from, or one above it.
+  /// `nosedive.json` from the folder the program is in or started from, or one above it, or else from the app's own
+  /// folder. Without any, the setup makes one there.
   pub fn find() -> Result<Self> {
-    let starts = [
-      std::env::current_exe().ok(),
-      std::env::current_dir().ok().map(|d| d.join("x")),
-    ];
-    for start in starts.into_iter().flatten() {
-      for dir in start.ancestors().skip(1) {
-        let file = dir.join("nosedive.json");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-          let read = serde_json::from_str::<Self>(&text);
-          return read
-            .map(|c| Self {
-              file: file.clone(),
-              ..c
-            })
-            .map_err(|e| format!("{}: {e}", file.display()));
-        }
-      }
-    }
-    Err("No nosedive.json found. Copy nosedive.example.json to nosedive.json and fill in where Basalt and the model are.".into())
+    let starts = if std::env::var_os(HOME).is_some() {
+      [None, None]
+    } else {
+      [
+        std::env::current_exe().ok(),
+        std::env::current_dir().ok().map(|d| d.join("x")),
+      ]
+    };
+    let near = starts
+      .iter()
+      .flatten()
+      .flat_map(|start| start.ancestors().skip(1))
+      .map(|dir| dir.join("nosedive.json"))
+      .find(|file| file.is_file());
+    let file = near.unwrap_or_else(|| home().join("nosedive.json"));
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|_| "{}".into());
+    serde_json::from_str::<Self>(&text)
+      .map(|c| Self {
+        file: file.clone(),
+        ..c
+      })
+      .map_err(|e| format!("{}: {e}", file.display()))
+  }
+
+  /// Is everything there to start the model?
+  pub fn ready(&self) -> bool {
+    let ear = self.audio.as_ref().is_none_or(|f| f.is_file());
+    self.basalt.is_file() && self.model.is_file() && ear
+  }
+
+  /// Basalt is one that the user put there, not one from the setup.
+  pub fn has_own_engine(&self) -> bool {
+    self.basalt.is_file() && !self.basalt.starts_with(home())
   }
 
   /// Write the settings back, leaving the rest of the file as it is.
   pub fn save(&self, settings: &Settings) -> Result<()> {
-    let read = std::fs::read_to_string(&self.file).map_err(text)?;
+    self.set(&serde_json::to_value(settings).map_err(text)?)
+  }
+
+  /// Change these lines of the file. `null` takes one out.
+  pub fn set(&self, new: &Value) -> Result<()> {
+    let read = std::fs::read_to_string(&self.file).unwrap_or_else(|_| "{}".into());
     let mut all: Value = serde_json::from_str(&read).map_err(text)?;
-    if let (Value::Object(all), Ok(Value::Object(new))) = (&mut all, serde_json::to_value(settings))
-    {
-      all.extend(new);
+    if let (Value::Object(all), Value::Object(new)) = (&mut all, new) {
+      all.extend(new.clone());
+      all.retain(|_, v| !v.is_null());
     }
     let out = serde_json::to_string_pretty(&all).map_err(text)?;
+    if let Some(dir) = self.file.parent() {
+      std::fs::create_dir_all(dir).map_err(text)?;
+    }
     std::fs::write(&self.file, out + "\n").map_err(|e| format!("{}: {e}", self.file.display()))
   }
+}
+
+/// Names another folder for what the setup fetches and writes.
+const HOME: &str = "NOSEDIVE_HOME";
+
+/// Where the app keeps its files.
+pub fn home() -> PathBuf {
+  std::env::var_os(HOME).map_or_else(
+    || {
+      let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+      local
+        .unwrap_or_else(std::env::temp_dir)
+        .join("com.stepupgaming.nosedive")
+    },
+    PathBuf::from,
+  )
+}
+
+/// A program that runs without a window of its own.
+pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
+  use std::os::windows::process::CommandExt;
+  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+  let mut c = Command::new(program);
+  c.creation_flags(CREATE_NO_WINDOW);
+  c
 }
 
 /// What the model is asked about.
@@ -119,7 +174,7 @@ pub struct Reply {
 pub struct Engine {
   http: ureq::Agent,
   base: String,
-  started: Option<(Child, Job)>,
+  started: Mutex<Option<(Child, Job)>>,
 }
 
 impl Engine {
@@ -129,29 +184,30 @@ impl Engine {
       .http_status_as_error(false)
       .build()
       .new_agent();
-    let mut engine = Self {
+    let engine = Self {
       http,
       base: format!("http://127.0.0.1:{}", config.port),
-      started: None,
+      started: Mutex::default(),
     };
     if engine.hears() {
       return Ok(engine);
     }
-    for file in [&config.basalt, &config.model] {
-      if !file.exists() {
-        return Err(format!(
-          "{} isn't there. Check nosedive.json.",
-          file.display()
-        ));
+    for file in [
+      Some(&config.basalt),
+      Some(&config.model),
+      config.audio.as_ref(),
+    ] {
+      if let Some(file) = file.filter(|f| !f.is_file()) {
+        return Err(format!("{} isn't there any more.", file.display()));
       }
     }
-    engine.started = Some(launch(config)?);
+    *engine.started() = Some(launch(config)?);
     let end = Instant::now() + Duration::from_secs(300);
     while Instant::now() < end {
       if engine.hears() {
         return Ok(engine);
       }
-      if let Some((child, _)) = &mut engine.started {
+      if let Some((child, _)) = &mut *engine.started() {
         if let Ok(Some(code)) = child.try_wait() {
           return Err(format!(
             "Basalt stopped while loading ({code}). See {}",
@@ -165,6 +221,18 @@ impl Engine {
       "Basalt took more than 5 minutes to load. See {}",
       log_file().display()
     ))
+  }
+
+  fn started(&self) -> MutexGuard<'_, Option<(Child, Job)>> {
+    self.started.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// End Basalt, if this program started it.
+  pub fn stop(&self) {
+    if let Some((mut child, job)) = self.started().take() {
+      drop(job); // ends Basalt and everything it started
+      let _ = child.wait();
+    }
   }
 
   fn status(&self) -> Option<Value> {
@@ -305,10 +373,7 @@ impl Engine {
 
 impl Drop for Engine {
   fn drop(&mut self) {
-    if let Some((mut child, job)) = self.started.take() {
-      drop(job); // ends Basalt and everything it started
-      let _ = child.wait();
-    }
+    self.stop();
   }
 }
 
@@ -321,13 +386,16 @@ pub fn log_file() -> PathBuf {
 }
 
 fn launch(config: &Config) -> Result<(Child, Job)> {
-  use std::os::windows::process::CommandExt;
-  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
   let log = std::fs::File::create(log_file()).map_err(text)?;
   let job = Job::new()?;
-  let child = Command::new(&config.basalt)
+  let ear = config
+    .audio
+    .iter()
+    .flat_map(|f| [OsStr::new("--audio"), f.as_os_str()]);
+  let child = quiet(&config.basalt)
     .args(["serve", "--model"])
     .arg(&config.model)
+    .args(ear)
     .args([
       "--port",
       &config.port.to_string(),
@@ -350,7 +418,6 @@ fn launch(config: &Config) -> Result<(Child, Job)> {
     .stdin(Stdio::null())
     .stdout(log.try_clone().map_err(text)?)
     .stderr(log)
-    .creation_flags(CREATE_NO_WINDOW)
     .spawn()
     .map_err(|e| format!("Basalt didn't start: {e}"))?;
   job.add(&child)?;
@@ -390,6 +457,23 @@ impl Job {
     // SAFETY: the child's handle is open for as long as `child` is.
     unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())).map_err(text) }
   }
+}
+
+/// Makes another program end when this one does, however it ends.
+pub fn end_with_us(process: u32) -> Result<()> {
+  use windows::Win32::Foundation::CloseHandle;
+  use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+  use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+  let job = Job::new()?;
+  unsafe {
+    let process =
+      OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, process).map_err(text)?;
+    let added = AssignProcessToJobObject(job.0, process).map_err(text);
+    let _ = CloseHandle(process);
+    added?;
+  }
+  std::mem::forget(job); // Windows closes it when this program ends
+  Ok(())
 }
 
 impl Drop for Job {

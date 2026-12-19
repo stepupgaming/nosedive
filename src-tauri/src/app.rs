@@ -1,6 +1,9 @@
 //! The windows: the orb with its label, and the sheet that drawings appear on.
 
 use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,18 +13,21 @@ use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
-  AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent,
+  AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
+  WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 
 use crate::actions::{Actions, Tools};
 use crate::draw::{Canvas, Pencil, Shape};
-use crate::engine::{Config, Engine, Settings};
+use crate::engine::{end_with_us, home, Config, Engine, Settings};
 use crate::eyes::Eyes;
 use crate::keys::{drop_messages, Claim, Combo};
 use crate::listener::{Listener, Report};
 use crate::look::{Looker, Mark};
 use crate::mic::{Mic, Recording, Script, Source, Talk};
 use crate::prompt::Scene;
+use crate::setup::{self, Plan, Progress, EAR, MODELS};
 use crate::win::{self, Area};
 
 const TOP: i32 = 10;
@@ -34,6 +40,22 @@ struct Control {
   shown: Arc<Shown>,
   /// how wide the label is, so that clicks beside it reach what lies under the window
   pill: AtomicU32,
+  engine: Arc<Mutex<Option<Arc<Engine>>>>,
+  setup: Arc<Installing>,
+}
+
+/// The setup while it runs, for a page that loads late.
+struct Installing {
+  stop: AtomicBool,
+  on: AtomicBool,
+  last: Mutex<Value>,
+}
+
+impl Installing {
+  fn set(&self, app: &AppHandle, v: Value) {
+    *self.last.lock().unwrap_or_else(PoisonError::into_inner) = v.clone();
+    let _ = app.emit_to("setup", "setup", v);
+  }
 }
 
 /// The user's settings, as keys to look for.
@@ -319,14 +341,135 @@ fn look(on: bool, control: State<Control>) -> Result<Settings, String> {
 
 #[tauri::command]
 fn show_settings(app: AppHandle) {
-  open_settings(&app);
+  open(&app, "settings");
 }
 
-fn open_settings(app: &AppHandle) {
-  if let Some(w) = app.get_webview_window("settings") {
+#[tauri::command]
+fn show_setup(app: AppHandle) {
+  open(&app, "setup");
+}
+
+fn open(app: &AppHandle, window: &str) {
+  if let Some(w) = app.get_webview_window(window) {
     let _ = w.show();
     let _ = w.set_focus();
   }
+}
+
+/// The settings, or the setup as long as there is nothing to set.
+fn open_main(app: &AppHandle) {
+  let ready = app.state::<Control>().keys.config.ready();
+  open(app, if ready { "settings" } else { "setup" });
+}
+
+#[tauri::command]
+fn setup_info(control: State<Control>) -> Value {
+  let config = &control.keys.config;
+  let now = config.ready().then(|| config.model.clone());
+  let plan = Plan::unfinished();
+  // the folder of the model in use, so that a switch back finds what was downloaded before
+  let folder = plan.as_ref().map(|p| p.folder.clone()).or_else(|| {
+    let ours = |f: &&PathBuf| MODELS.iter().any(|m| f.ends_with(m.file.name));
+    Some(now.as_ref().filter(ours)?.parent()?.to_owned())
+  });
+  json!({
+    "models": MODELS.map(|m| json!({"id": m.id, "title": m.title, "about": m.about, "bytes": m.file.bytes})),
+    "ear": EAR.bytes,
+    "folder": with_room(&folder.unwrap_or_else(setup::best_folder)),
+    "plan": plan,
+    "now": now.as_deref().map(model_name),
+    "state": *control.setup.last.lock().unwrap_or_else(PoisonError::into_inner),
+  })
+}
+
+/// What is in that folder already, and how much room there is.
+fn with_room(folder: &Path) -> Value {
+  let models = MODELS.iter().map(|m| (m.id, &m.file));
+  let there = models.chain([("ear", &EAR)]);
+  let there: Vec<_> = there
+    .filter(|(_, f)| setup::has(folder, f))
+    .map(|(id, _)| id)
+    .collect();
+  json!({"path": folder, "free": setup::free(folder), "there": there})
+}
+
+fn model_name(file: &Path) -> String {
+  let ours = MODELS.iter().find(|m| file.ends_with(m.file.name));
+  let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+  ours.map_or_else(|| stem.into_owned(), |m| m.title.into())
+}
+
+/// The model in use.
+#[tauri::command]
+fn model(control: State<Control>) -> String {
+  model_name(&control.keys.config.model)
+}
+
+/// Does that model file have an ear?
+#[tauri::command(async)]
+fn check_model(path: &str) -> Result<bool, String> {
+  setup::check_model(&setup::clean(path))
+}
+
+#[tauri::command(async)]
+fn browse_model(window: WebviewWindow) -> Option<PathBuf> {
+  let ask = window.dialog().file().set_parent(&window);
+  let ask = ask.add_filter("Basalt model", &["basalt"]);
+  ask.blocking_pick_file()?.into_path().ok()
+}
+
+#[tauri::command(async)]
+fn browse_folder(window: WebviewWindow) -> Option<Value> {
+  let ask = window.dialog().file().set_parent(&window);
+  let folder = ask.blocking_pick_folder()?.into_path().ok()?;
+  Some(with_room(&folder))
+}
+
+/// Carry out the plan, then begin again with the new model.
+#[tauri::command]
+fn install(plan: Plan, app: AppHandle, control: State<Control>) {
+  let work = control.setup.clone();
+  if work.on.swap(true, Ordering::Relaxed) {
+    return;
+  }
+  work.stop.store(false, Ordering::Relaxed);
+  work.set(&app, json!({"on": true, "doing": "Starting"}));
+  let (keys, engine) = (control.keys.clone(), control.engine.clone());
+  std::thread::spawn(move || {
+    let show = |p: &Progress| {
+      let mut v = json!(p);
+      v["on"] = json!(true);
+      work.set(&app, v);
+    };
+    let done = setup::install(&plan, &keys.config, &work.stop, &show);
+    work.on.store(false, Ordering::Relaxed);
+    match done {
+      Ok(()) => {
+        let old = engine.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(old) = old {
+          old.stop(); // or the new start would find the old model still running
+        }
+        app.restart();
+      }
+      Err(e) if e == setup::PAUSED => {
+        let mut v = work
+          .last
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .clone();
+        v["on"] = json!(false);
+        v["paused"] = json!(true);
+        v["speed"] = json!(0);
+        work.set(&app, v);
+      }
+      Err(e) => work.set(&app, json!({"on": false, "problem": e})),
+    }
+  });
+}
+
+#[tauri::command]
+fn pause_install(control: State<Control>) {
+  control.setup.stop.store(true, Ordering::Relaxed);
 }
 
 impl Control {
@@ -387,9 +530,15 @@ fn listen(l: &mut Listener, keys: &Arc<Keys>) -> Result<(), String> {
 }
 
 /// Loads Qwen4 once, then listens whenever it is switched on.
-fn work(shown: &Arc<Shown>, stop: &Arc<AtomicBool>, start: &Receiver<()>) -> Result<(), String> {
+fn work(
+  shown: &Arc<Shown>,
+  stop: &Arc<AtomicBool>,
+  start: &Receiver<()>,
+  running: &Mutex<Option<Arc<Engine>>>,
+) -> Result<(), String> {
   shown.set("loading", "Loading Qwen4");
   let engine = Arc::new(Engine::start(&shown.keys.config)?);
+  *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(engine.clone());
   let sheet = Arc::new(Sheet(shown.app.clone(), shown.clone()));
   let keys = shown.keys.clone();
   let looker = Looker::new(engine.clone(), sheet.clone(), move || keys.settings().look);
@@ -496,31 +645,10 @@ fn watch(app: &AppHandle, orb: &WebviewWindow) {
 }
 
 fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-  let window = |name: &str| {
-    app
-      .get_webview_window(name)
-      .ok_or(format!("no {name} window"))
-  };
-  let (orb, sheet) = (window("orb")?, window("sheet")?);
   let config = Config::find()?;
   let moved = config.settings.orb;
-  if let Some(screen) = orb.primary_monitor()? {
-    let x = screen.position().x + (screen.size().width as i32 - orb.outer_size()?.width as i32) / 2;
-    orb.set_position(PhysicalPosition::new(x, screen.position().y + TOP))?;
-    sheet.set_position(*screen.position())?;
-    sheet.set_size(*screen.size())?;
-  }
-  if let Some((x, y)) = moved {
-    win::set_home(x, y);
-    if let Some(a) = win::home().filter(|a| a.has(x, y)) {
-      orb.set_position(PhysicalPosition::new(x, y))?;
-      sheet.set_position(PhysicalPosition::new(a.left, a.top))?;
-      sheet.set_size(PhysicalSize::new(a.width(), a.height()))?;
-    }
-  }
-  sheet.set_ignore_cursor_events(true)?;
-  orb.show()?;
-
+  let ready = config.ready();
+  let running = Arc::new(Mutex::new(None));
   let (start, started) = channel();
   let stop = Arc::new(AtomicBool::new(false));
   let last = Mutex::new(json!({"state": "loading", "label": "Loading"}));
@@ -542,12 +670,66 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     start,
     shown: shown.clone(),
     pill: AtomicU32::new(0),
+    engine: running.clone(),
+    setup: Arc::new(Installing {
+      stop: AtomicBool::new(false),
+      on: AtomicBool::new(false),
+      last: Mutex::new(json!({"on": false})),
+    }),
   });
-  std::thread::spawn(move || {
-    if let Err(e) = work(&shown, &stop, &started) {
-      shown.set("failed", &e);
+
+  // only now, since the pages ask for that state as soon as they load
+  for w in &app.config().app.windows {
+    WebviewWindowBuilder::from_config(app, w)?.build()?;
+  }
+  // after a crash the pages' own program would go on for a minute, and Nosedive couldn't start again until it ended
+  if let Some((_, w)) = app.webview_windows().iter().next() {
+    w.with_webview(|w| {
+      let mut id = 0;
+      let found = unsafe {
+        w.controller()
+          .CoreWebView2()
+          .and_then(|v| v.BrowserProcessId(&mut id))
+      };
+      if found.is_ok() {
+        let _ = end_with_us(id);
+      }
+    })?;
+  }
+  let window = |name: &str| {
+    app
+      .get_webview_window(name)
+      .ok_or(format!("no {name} window"))
+  };
+  let (orb, sheet) = (window("orb")?, window("sheet")?);
+  if let Some(screen) = orb.primary_monitor()? {
+    let x = screen.position().x + (screen.size().width as i32 - orb.outer_size()?.width as i32) / 2;
+    orb.set_position(PhysicalPosition::new(x, screen.position().y + TOP))?;
+    sheet.set_position(*screen.position())?;
+    sheet.set_size(*screen.size())?;
+  }
+  if let Some((x, y)) = moved {
+    win::set_home(x, y);
+    if let Some(a) = win::home().filter(|a| a.has(x, y)) {
+      orb.set_position(PhysicalPosition::new(x, y))?;
+      sheet.set_position(PhysicalPosition::new(a.left, a.top))?;
+      sheet.set_size(PhysicalSize::new(a.width(), a.height()))?;
     }
-  });
+  }
+  sheet.set_ignore_cursor_events(true)?;
+  if ready {
+    orb.show()?;
+  } else {
+    open(app, "setup");
+  }
+
+  if ready {
+    std::thread::spawn(move || {
+      if let Err(e) = work(&shown, &stop, &started, &running) {
+        shown.set("failed", &e);
+      }
+    });
+  }
 
   let toggle = MenuItem::with_id(app, "toggle", "Turn on or off", true, None::<&str>)?;
   let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
@@ -561,18 +743,53 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
   tray
     .on_menu_event(|app, e| match e.id.as_ref() {
       "quit" => app.exit(0),
-      "settings" => open_settings(app),
+      "settings" => open_main(app),
+      _ if !app.state::<Control>().keys.config.ready() => open(app, "setup"),
       _ => app.state::<Control>().toggle(),
     })
     .build(app)?;
 
   let app = app.clone();
+  let here = app.clone();
+  std::thread::spawn(move || win::when_called("NosediveShow", || open_main(&here)));
   std::thread::spawn(move || watch(&app, &orb));
   Ok(())
 }
 
+/// Two of them would both do every command, so only one runs: the one that has this file open. After a restart the old
+/// one gets a moment to end. `None` when another one is running.
+fn alone() -> Option<Option<File>> {
+  const IN_USE: i32 = 32;
+  let _ = std::fs::create_dir_all(home());
+  let end = Instant::now() + Duration::from_secs(3);
+  loop {
+    let mut open = OpenOptions::new();
+    let open = open.create(true).append(true).share_mode(0);
+    match open.open(home().join("running")) {
+      Ok(f) => return Some(Some(f)),
+      Err(e) if e.raw_os_error() != Some(IN_USE) => return Some(None),
+      Err(_) if Instant::now() > end => return None,
+      Err(_) => std::thread::sleep(Duration::from_millis(50)),
+    }
+  }
+}
+
+/// The web view of the last run takes a while to end, and no new one starts until then.
+fn wait_for_old_pages() {
+  if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    let held = Path::new(&local).join("com.stepupgaming.nosedive/EBWebView/lockfile");
+    win::wait(Duration::from_secs(10), || !held.exists());
+  }
+}
+
 pub fn run() {
+  let Some(_only) = alone() else {
+    win::call("NosediveShow");
+    return;
+  };
+  wait_for_old_pages();
   tauri::Builder::default()
+    .plugin(tauri_plugin_dialog::init())
     .invoke_handler(tauri::generate_handler![
       shown,
       toggle,
@@ -581,11 +798,24 @@ pub fn run() {
       record_key,
       hands_free,
       look,
-      show_settings
+      show_settings,
+      show_setup,
+      setup_info,
+      model,
+      check_model,
+      browse_model,
+      browse_folder,
+      install,
+      pause_install
     ])
     .on_window_event(|window, e| {
       if let WindowEvent::CloseRequested { api, .. } = e {
-        api.prevent_close(); // the settings can be opened again
+        let control = window.state::<Control>();
+        let idle = !control.setup.on.load(Ordering::Relaxed);
+        if window.label() == "setup" && idle && !control.keys.config.ready() {
+          window.app_handle().exit(0); // nothing to show without a model
+        }
+        api.prevent_close(); // it can be opened again from the tray
         let _ = window.hide();
       }
     })

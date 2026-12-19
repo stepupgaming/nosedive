@@ -7,15 +7,15 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Dwm::{
   DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::{
-  GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-  PROCESS_QUERY_LIMITED_INFORMATION,
+  CreateEventW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, SetEvent,
+  WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -248,6 +248,23 @@ pub fn bring(w: Id) -> bool {
     }
   }
   false
+}
+
+/// Tell the Nosedive that is running something.
+pub fn call(name: &str) {
+  if let Ok(event) = unsafe { CreateEventW(None, false, false, &HSTRING::from(name)) } {
+    let _ = unsafe { SetEvent(event) };
+    let _ = unsafe { CloseHandle(event) };
+  }
+}
+
+/// Does this each time another program uses `call` with the same name. Never ends.
+pub fn when_called(name: &str, then: impl Fn()) {
+  if let Ok(event) = unsafe { CreateEventW(None, false, false, &HSTRING::from(name)) } {
+    while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+      then();
+    }
+  }
 }
 
 /// Waits until something is so, looking often.

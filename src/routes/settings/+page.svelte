@@ -25,6 +25,7 @@
   ];
 
   let settings = $state<Settings>();
+  let model = $state("");
   let waiting = $state<Key>();
   let problem = $state<{ key: Key; text: string }>();
 
@@ -51,6 +52,7 @@
   }
 
   onMount(async () => {
+    model = await invoke<string>("model");
     settings = await invoke<Settings>("settings");
   });
 </script>
@@ -133,6 +135,20 @@
           onchange={(e) => handsFree(e.currentTarget.checked)}
         >
       </label>
+    </section>
+
+    <section>
+      <div>
+        <h2>Model</h2>
+        <p>
+          {model}
+          is in use. Switching to another one downloads it first, 39 GB, unless
+          it is on this PC already.
+        </p>
+      </div>
+      <button type="button" class="key" onclick={() => invoke("show_setup")}>
+        Change
+      </button>
     </section>
   {/if}
 </main>

@@ -22,7 +22,9 @@ hound = "3"
 base64 = "0.22"
 png = "0.18"
 regex = "1"
-ureq = { version = "3", default-features = false, features = ["json"] }
+ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
+tauri-plugin-dialog = "2"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = "0.26"
@@ -34,7 +36,9 @@ windows = { version = "0.62", features = [
   "Win32_Media",
   "Win32_Media_Audio",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
+  "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",

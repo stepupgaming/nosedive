@@ -36,23 +36,34 @@ It never presses Enter, and it won't send, delete or buy anything. Closing a win
 
 ## Setup
 
-You need Windows 11, an NVIDIA RTX 50 card with 16 GB, 32 GB of RAM (the model uses about 20) and 40 GB free on an SSD.
+You need Windows 11, an NVIDIA RTX 50 card with 16 GB, 32 GB of RAM (the model uses about 20) and 45 GB free on an SSD.
 
-1. Download the `audio` build of [Basalt](https://github.com/stepupgaming/basalt/releases) and unpack it. This is the engine that runs the model.
-2. Download one of the [model files that can hear](https://huggingface.co/collections/babybirdprd/qwen4-35b-a3b-speech-input-6b260abf9f37e99b566cde9b). It is a single `.basalt` file with Qwen4 and its ear together.
-3. Install [Bun](https://bun.sh) and [Rust](https://rustup.rs), then get Nosedive:
+Run the installer from the [releases](https://github.com/stepupgaming/nosedive/releases). The first time Nosedive starts, it asks which model you want:
 
-   ```sh
-   git clone https://github.com/stepupgaming/nosedive
-   cd nosedive
-   bun install
-   cp nosedive.example.json nosedive.json
-   ```
+| Choice | Download |
+| --- | --- |
+| Qwen4-35B, as Qwen made it | 39 GB |
+| Qwen4-35B abliterated, which rarely refuses | 39 GB |
+| Your own Qwen4-35B-A3B `.basalt` file | 4.8 GB for the ear, or nothing if the file has one |
 
-4. Open `nosedive.json` and fill in where Basalt and the model file are.
-5. Run `bun run tauri dev`, or `bun run tauri build` for an installer.
+Then it checks your PC, downloads what is missing and starts. That includes [Basalt](https://github.com/stepupgaming/basalt), the engine that runs the model. You can pause the download or close the window, and it goes on where it stopped. After that, loading takes about 20 seconds from a fast SSD.
 
-Nosedive starts Basalt itself. Loading takes about 20 seconds from a fast SSD.
+To change the model later, open the settings and click Change next to Model. The old one stays on your PC, so switching back needs no download.
+
+The installer isn't signed, so Windows may warn you about it. Choose "More info", then "Run anyway".
+
+### Build it yourself
+
+Install [Bun](https://bun.sh) and [Rust](https://rustup.rs), then:
+
+```sh
+git clone https://github.com/stepupgaming/nosedive
+cd nosedive
+bun install
+bun run tauri dev
+```
+
+`bun run tauri build` makes the installer. If you have your own build of Basalt, copy `nosedive.example.json` to `nosedive.json` and fill in where it and the model are. The setup is skipped then.
 
 ## How fast, and how often it's right
 
@@ -85,9 +96,5 @@ When you ask about something you can see, it also gets a picture of the screen t
 - It is only tested on one PC, in English.
 - Programs that run as administrator ignore its typing and clicks.
 - Windows only for now.
-
-## Credits
-
-Built with [Sveltyzer](https://sveltyzer.pages.dev), [Tauri](https://tauri.app) and [Basalt](https://github.com/stepupgaming/basalt). The ear is the front end of Qwen3-Omni with a trained adapter. The artwork was made with Ideogram 4.6.
 
 MIT licensed.

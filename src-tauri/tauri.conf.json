@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "orb",
+        "create": false,
         "title": "Nosedive",
         "url": "/orb",
         "width": 460,
@@ -29,6 +30,7 @@
       },
       {
         "label": "sheet",
+        "create": false,
         "title": "Nosedive drawing",
         "url": "/sheet",
         "width": 800,
@@ -45,10 +47,25 @@
       },
       {
         "label": "settings",
+        "create": false,
         "title": "Nosedive settings",
         "url": "/settings",
         "width": 520,
-        "height": 490,
+        "height": 620,
+        "center": true,
+        "resizable": false,
+        "maximizable": false,
+        "backgroundColor": "#131416",
+        "theme": "Dark",
+        "visible": false
+      },
+      {
+        "label": "setup",
+        "create": false,
+        "title": "Nosedive setup",
+        "url": "/setup",
+        "width": 560,
+        "height": 590,
         "center": true,
         "resizable": false,
         "maximizable": false,
@@ -63,7 +80,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

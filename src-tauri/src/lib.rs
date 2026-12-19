@@ -12,6 +12,7 @@ pub mod look;
 pub mod mic;
 pub mod prompt;
 pub mod screen;
+pub mod setup;
 pub mod win;
 pub mod words;
 
