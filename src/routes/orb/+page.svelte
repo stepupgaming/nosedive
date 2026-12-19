@@ -6,7 +6,14 @@
 
   interface Shown {
     label: string;
-    state: "loading" | "ready" | "listening" | "working" | "failed" | "stopped";
+    state:
+      | "loading"
+      | "ready"
+      | "listening"
+      | "working"
+      | "answer"
+      | "failed"
+      | "stopped";
   }
 
   /** How long the core stays lit after the last sound, in ms. */
@@ -30,6 +37,8 @@
         return 0.1 + 0.3 * breath;
       case "working":
         return 0.7 + 0.3 * Math.sin(seconds * 9) ** 2;
+      case "answer":
+        return 0.35 + 0.15 * breath;
       case "ready":
         return 0.03 + 0.05 * breath;
       case "listening":
@@ -148,10 +157,11 @@
   <div
     class="pill"
     class:failed={shown.state === "failed"}
+    class:answer={shown.state === "answer"}
     bind:offsetWidth={width}
   >
     <span title={shown.label}>{shown.label}</span>
-    {#if shown.state === "ready"}
+    {#if shown.state === "ready" || shown.state === "answer"}
       <button
         type="button"
         aria-label="Settings"
@@ -224,6 +234,12 @@
     overflow: hidden;
     -webkit-line-clamp: 2;
     line-clamp: 2;
+  }
+
+  .pill.answer {
+    font-size: 14px;
+    font-weight: 600;
+    border-color: rgb(255 122 41 / 0.7);
   }
 
   .pill.failed {

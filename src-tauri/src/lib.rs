@@ -8,6 +8,7 @@ mod eyes;
 pub mod keys;
 pub mod levels;
 pub mod listener;
+pub mod look;
 pub mod mic;
 pub mod prompt;
 pub mod screen;

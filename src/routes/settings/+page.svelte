@@ -5,6 +5,7 @@
 
   interface Settings {
     hands_free: boolean;
+    look: boolean;
     switch_key: string;
     talk_key: string;
   }
@@ -43,6 +44,10 @@
 
   async function handsFree(on: boolean) {
     settings = await invoke<Settings>("hands_free", { on });
+  }
+
+  async function look(on: boolean) {
+    settings = await invoke<Settings>("look", { on });
   }
 
   onMount(async () => {
@@ -89,6 +94,26 @@
         </button>
       </section>
     {/each}
+
+    <section>
+      <div>
+        <h2>Look at the screen</h2>
+        <p>
+          For "which one is cheapest?" or "press the green one". Pictures of
+          your screen stay on this PC and are never saved.
+        </p>
+      </div>
+      <label>
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label="Look at the screen"
+          aria-checked={settings.look}
+          checked={settings.look}
+          onchange={(e) => look(e.currentTarget.checked)}
+        >
+      </label>
+    </section>
 
     <section>
       <div>

@@ -16,6 +16,12 @@ Everything runs on your own graphics card. [Qwen4-35B-A3B](https://huggingface.c
 | "Click Settings", "Scroll down", "Go back" | works in the window in front |
 | "Show Discord", "Close Notepad" | switches to or closes a window that is open |
 | "Draw a rocket ship flying past the moon" | draws it over your screen |
+| "Put this on the left", "Make Spotify bigger", "Minimize Discord" | moves the window |
+| "Which of these is the cheapest?", "Circle the settings button" | looks at your screen, puts a ring around it and tells you |
+| "Open the green one" | looks at your screen and clicks it |
+| "What's 15 percent off 89?" | shows the answer beside the core |
+| "Turn it down", "Pause", "Next song" | volume and media keys |
+| "I need to do some sums" | works out that you want the calculator |
 | "Open Word, no, Excel" | opens Excel |
 | "Undo that" | takes back the last thing it did |
 
@@ -54,21 +60,24 @@ Measured on one PC with an RTX 5060 Ti 16 GB, by playing 117 recorded commands i
 
 | Recordings | Ended right | From the end of speech to the final action |
 |---|---|---|
-| A real person, 9 commands | 9 | 0.28 s typical, 0.41 s for the slowest tenth |
-| Generated voices, 108 commands | 82 | 0.30 to 0.43 s typical, 0.5 to 1 s for the slowest tenth |
-| Hands-free, 44 of the hard ones | 36 | 0.64 s typical, 1.1 s for the slowest tenth |
+| A real person, 9 commands | 9 | 0.31 s typical, 0.69 s for the slowest tenth |
+| Generated voices, 64 commands | 54 | 0.51 s typical, about 0.95 s for the slowest tenth |
+| Generated voices, 44 hard ones | 36 | 0.72 s typical, 0.96 s for the slowest tenth |
+| The same 44, hands-free | 39 | 0.69 s typical, 0.99 s for the slowest tenth |
 
-"Typical" is the median of each set. An earlier run got 94 of the 117 right instead of 91, so expect it to vary a little. The app was tuned on some of these recordings, so your own results may be worse.
+"Typical" is the median of each set. The count is strict: 7 of the 18 misses with push-to-talk did something most people would accept, such as a search with the words in another order. The app was tuned on some of these recordings, so your own results may be worse. Looking at the screen adds about half a second.
 
-What it gets wrong most: small talk or a question taken as something to type or search, names that sound alike, and a change of mind that it mishears. Say "undo that" to take the last action back.
+What it gets wrong most: names that sound alike, and a change of mind that it mishears. Say "undo that" to take the last action back.
 
 ## How it works
 
-While you hold the key, your voice goes into the model in small pieces, so it has already heard nearly everything when you let go. Each time you pause, it writes down what it would do. If you let go without adding anything, that answer is used at once.
+While you hold the key, your voice goes into the model in small pieces, so it has already heard nearly everything when you let go. Each time you pause, it writes down the words it heard and what it would do. If you let go without adding anything, that answer is used at once.
 
-Next to your voice, the model knows which windows are open, the names of the buttons and links in front of you, and the last few things it did. That's how "close it" works. It reads the names through UI Automation, the same interface screen readers use, so it takes no screenshots.
+Next to your voice, the model knows which windows are open, the names of the buttons and links in front of you, and the last few things it did. That's how "close it" works. It gets the names through UI Automation, the same interface screen readers use.
 
-After acting, it listens to the same recording once more and writes the words down. If you corrected yourself halfway and the first answer missed that, the wrong action is undone and replaced.
+If the words hold a change of mind, such as "no, wait", it reads them once more before it decides what to do.
+
+When you ask about something you can see, it also gets a picture of the screen the front window is on. The picture is taken when you start talking and goes only to the model on your own PC. Nothing is saved. You can switch this off in the settings.
 
 ## Known problems
 

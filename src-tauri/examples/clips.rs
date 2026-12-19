@@ -263,10 +263,9 @@ fn main() -> Result<(), String> {
       {
         let said = e["said"].as_str().unwrap_or_default();
         println!(
-          "       {:+.2} s {} {} p {} {said:?} {} undid {}",
+          "       {:+.2} s {} p {} {said:?} {} undid {}",
           t - c.end,
           e["event"].as_str().unwrap_or_default(),
-          if e["checked"] == true { "words" } else { "" },
           e["p"],
           e.get("steps").or(e.get("did")).unwrap_or(&json!([])),
           e.get("undone").unwrap_or(&json!([])),

@@ -9,12 +9,12 @@
 //!   the actions run at once, as a draft.
 //! - They go on after that: at the next pause the actions for everything said are written again. What is the same stays,
 //!   the rest is undone and replaced.
-//! - Still quiet: the words are written down too, to catch corrections (see `words`).
 //! - `COMMIT` seconds of silence: the command is settled, and the next speech is a new one.
 //!
-//! "undo" and "click" can't be taken back, so they wait for more silence.
+//! "undo", "click" and "look" (which may click) can't be taken back, so there they wait for more silence.
 //!
-//! In both, the first steps of a long sentence are done while the rest is still being said.
+//! In both, the first steps of a long sentence are done while the rest is still being said, and an answer holds the words
+//! as well as the actions. If the words hold a correction, the actions are picked again from them (see `words`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::actions::{parse, Actions, Step, Wish};
+use crate::actions::{Actions, Step, Wish};
 use crate::engine::{Engine, Input, Result};
 use crate::levels::Levels;
 use crate::mic::{Source, Talk};
-use crate::prompt::{system, Scene};
+use crate::prompt::{answer, system, Scene};
 use crate::words;
 
 const RATE: usize = 16000;
@@ -34,10 +34,9 @@ const ACT: f32 = 0.2;
 const FALLBACK: f32 = 0.9;
 const COMMIT: f32 = 2.0;
 const CLICK: f32 = 0.5;
-const CHECK: f32 = 0.15; // seconds of quiet after acting before the words are checked
 const LAST_SOUND: f32 = 0.06; // the key may be let go during the last word: wait for this much quiet,
 const LONGEST_TAIL: Duration = Duration::from_millis(250); // but no longer than this
-const SHORT: i64 = 200; // frames; a shorter command has no room for a correction, so its click or undo needn't wait for the check
+const LONGEST_ANSWER: u32 = 160; // tokens: the words, and up to four actions
 const SHOWN: Duration = Duration::from_secs(5); // how long the last action stays on the label
 const ANEW: Duration = Duration::from_secs(60); // prepare the microphone again, in case another one was plugged in
 const MAX_FRAMES: i64 = 6000;
@@ -60,8 +59,9 @@ pub struct Listener<'a> {
   pub scene: Box<dyn Fn() -> Scene + 'a>,
   /// do the first steps of a long sentence before it ends
   pub early: bool,
+  /// a command begins: the moment to look at the screen
+  pub glance: Box<dyn Fn() + 'a>,
   system: String,
-  write_down: String,
   told: Option<Scene>,
   told_at: Instant,
   history: Vec<Arc<Step>>,
@@ -81,11 +81,17 @@ struct Command {
 /// The speaker seemed finished, and this was done.
 struct Draft {
   at: i64,
-  done: Vec<Wish>,
-  unchecked: bool,
-  check_from: f32,
   undo: bool,
-  clicks: Vec<Arc<Step>>,
+  waiting: Vec<Arc<Step>>,
+}
+
+/// What the model made of the sound.
+struct Thought {
+  heard: String,
+  want: Vec<Wish>,
+  pause: f32,
+  read_ms: f64,
+  ask_ms: f64,
 }
 
 impl Command {
@@ -104,15 +110,15 @@ impl Command {
 }
 
 impl Draft {
-  fn new(at: i64, done: Vec<Wish>, steps: &[Arc<Step>], check_from: f32) -> Self {
-    let undo = done.iter().any(|w| w.verb == "undo");
+  fn new(at: i64, want: &[Wish], steps: &[Arc<Step>]) -> Self {
     Self {
       at,
-      done,
-      unchecked: true,
-      check_from,
-      undo,
-      clicks: waiting(steps),
+      undo: want.iter().any(|w| w.verb == "undo"),
+      waiting: steps
+        .iter()
+        .filter(|s| s.wish.is_final() && !s.did())
+        .cloned()
+        .collect(),
     }
   }
 }
@@ -132,8 +138,8 @@ impl<'a> Listener<'a> {
       stop,
       scene,
       early: true,
+      glance: Box::new(|| ()),
       system: String::new(),
-      write_down: words::system(&actions.app_names()),
       told: None,
       told_at: Instant::now(),
       history: Vec::new(),
@@ -142,18 +148,51 @@ impl<'a> Listener<'a> {
 
   /// Read the instructions once, so the first command isn't slower than the rest.
   pub fn warm(&mut self) -> Result<()> {
-    self.tell()?;
-    self.read_ahead(&self.write_down)
+    self.tell()
   }
 
-  fn read_ahead(&self, system: &str) -> Result<()> {
+  fn read_ahead(&self) -> Result<()> {
     let s = self.engine.begin()?;
     self.engine.feed(&s, &vec![0.0; RATE / 2])?;
     self
       .engine
-      .ask(system, Input::Sound(&s), 1, |_| true, |_| true)?;
+      .ask(&self.system, Input::Sound(&s), 1, |_| true, |_| true)?;
     self.engine.end(&s);
     Ok(())
+  }
+
+  /// The words of everything said so far and the actions they ask for, or `None` when the gate refused.
+  fn think(&self, stream: &str, gate: impl Fn(f32) -> bool) -> Result<Option<Thought>> {
+    let t = Instant::now();
+    let yes = |_: f32| true;
+    let sound = Input::Sound(stream);
+    let reply = self
+      .engine
+      .ask(&self.system, sound, LONGEST_ANSWER, gate, |_| true)?;
+    let Some(text) = reply.text else {
+      return Ok(None);
+    };
+    let (heard, mut want) = answer(&text);
+    let heard = words::mend(&heard);
+    if words::dropped(&heard) {
+      want.clear();
+    } else if words::corrects(&heard) {
+      let said = Input::Text(&heard);
+      let again = self
+        .engine
+        .ask(&self.system, said, LONGEST_ANSWER, yes, |_| true)?;
+      let (_, picked) = answer(&again.text.unwrap_or_default());
+      if !picked.is_empty() || words::cancels(&heard) {
+        want = picked;
+      }
+    }
+    Ok(Some(Thought {
+      heard,
+      want,
+      pause: reply.pause,
+      read_ms: reply.read_ms,
+      ask_ms: t.elapsed().as_secs_f64() * 1000.0,
+    }))
   }
 
   /// The instructions, with what is on screen and what was done last. Read now, so the next command needn't wait.
@@ -170,7 +209,7 @@ impl<'a> Listener<'a> {
       return Ok(());
     }
     self.system = system(&scene);
-    self.read_ahead(&self.system)?;
+    self.read_ahead()?;
     let ms = self.told_at.elapsed().as_secs_f64() * 1000.0;
     self.report.log(json!({"event": "told", "ms": ms, "windows": scene.windows.len(), "names": scene.names.len()}));
     self.told = Some(scene);
@@ -212,8 +251,9 @@ impl<'a> Listener<'a> {
     self.report.state("hearing");
     let mut c = Command::new(self.engine.begin()?, 0, Vec::new());
     self.tell()?; // the microphone keeps what is said meanwhile
+    (self.glance)();
     let mut lv = Levels::new();
-    let mut ready: Option<(i64, String)> = None;
+    let mut ready: Option<(i64, Thought)> = None;
     while talk.held() && lv.n < MAX_FRAMES && !self.stop.load(Ordering::Relaxed) {
       if talk.spoiled() {
         self.put(&mut c, &[]);
@@ -227,14 +267,7 @@ impl<'a> Listener<'a> {
       let news = lv.last > 0 && ready.as_ref().is_none_or(|(at, _)| lv.last > at + 5);
       if news && lv.silence() >= 0.1 {
         let last = lv.last;
-        let reply = self.engine.ask(
-          &self.system,
-          Input::Sound(&c.stream),
-          64,
-          |_| true,
-          |_| true,
-        )?;
-        ready = reply.text.map(|said| (last, said));
+        ready = self.think(&c.stream, |_| true)?.map(|t| (last, t));
       } else if self.early && lv.n - c.glimpse_at >= EARLY_EVERY {
         self.glimpse(&mut c, &mut lv, &mut *source)?;
       }
@@ -255,51 +288,16 @@ impl<'a> Listener<'a> {
     }
     let in_time = ready.filter(|(at, _)| lv.last <= at + 5);
     let guessed = in_time.is_some();
-    let said = match in_time {
-      Some((_, said)) => said,
-      None => {
-        let reply = self.engine.ask(
-          &self.system,
-          Input::Sound(&c.stream),
-          64,
-          |_| true,
-          |_| true,
-        )?;
-        reply.text.unwrap_or_default()
-      }
+    let thought = match in_time {
+      Some((_, t)) => Some(t),
+      None => self.think(&c.stream, |_| true)?,
     };
-    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-    let done = parse(&said);
-    let undone = self.put(&mut c, &done);
-    c.draft = Some(Draft::new(lv.n, done.clone(), &c.steps, 0.0));
-    self.say_acted(
-      &c,
-      &lv,
-      lv.last,
-      &said,
-      undone,
-      json!({"guessed": guessed, "released_ms": ms(released)}),
-    );
-    let for_good = done.iter().any(|w| matches!(w.verb, "undo" | "click"));
-    if !(for_good && lv.last < SHORT) {
-      let t = Instant::now();
-      let (heard, want) = self.check(&c, &done, lv.last, &|| talk.held() && !talk.spoiled())?;
-      if let Some(want) = want {
-        let undone = self.put(&mut c, &want);
-        c.draft = Some(Draft::new(lv.n, want, &c.steps, 0.0));
-        self.say_acted(
-          &c,
-          &lv,
-          lv.last,
-          &heard,
-          undone,
-          json!({"checked": true, "ask_ms": ms(t)}),
-        );
-      } else {
-        self
-          .report
-          .log(json!({"event": "heard", "said": heard, "ms": ms(t)}));
-      }
+    if let Some(t) = thought {
+      let undone = self.put(&mut c, &t.want);
+      c.draft = Some(Draft::new(lv.n, &t.want, &c.steps));
+      let ms = released.elapsed().as_secs_f64() * 1000.0;
+      let about = json!({"guessed": guessed, "released_ms": ms, "ask_ms": t.ask_ms});
+      self.say_acted(&c, &lv, lv.last, &t.heard, undone, about);
     }
     self.finish_waiting(&mut c);
     self
@@ -334,6 +332,7 @@ impl<'a> Listener<'a> {
           lv.n,
           std::mem::take(&mut tail),
         ));
+        (self.glance)();
         self.report.state("hearing");
         continue;
       };
@@ -358,7 +357,7 @@ impl<'a> Listener<'a> {
             self.report.state("listening");
           }
         } else {
-          self.reconsider(c, &mut lv, source)?;
+          self.quiet(c, silence);
         }
       } else if silence >= 0.1 {
         self.at_pause(c, &mut lv, source)?;
@@ -393,109 +392,33 @@ impl<'a> Listener<'a> {
   fn at_pause(&mut self, c: &mut Command, lv: &mut Levels, source: &mut dyn Source) -> Result<()> {
     let (silence, n0, last0) = (lv.silence(), lv.n, lv.last);
     let gate = |p: f32| p >= ACT || silence >= FALLBACK;
-    let reply = self
-      .engine
-      .ask(&self.system, Input::Sound(&c.stream), 64, gate, |_| true)?;
-    let Some(said) = reply.text else {
+    let Some(t) = self.think(&c.stream, gate)? else {
       return Ok(());
     };
-    let want = parse(&said);
     self.hear(c, lv, source, Duration::ZERO);
     if lv.last > last0 + 5 && lv.loud_in(((lv.n - n0).clamp(1, 99)) as usize) >= 5 {
-      self.report.log(json!({"event": "dropped", "said": said})); // they went on while Qwen4 was writing
+      self
+        .report
+        .log(json!({"event": "dropped", "said": t.heard})); // they went on while Qwen4 was writing
       return Ok(());
     }
-    let undone = self.put(c, &want);
-    c.draft = Some(Draft::new(lv.n, want, &c.steps, silence + CHECK));
-    self.say_acted(c, lv, last0, &said, undone, json!({"p": reply.pause, "silence": silence, "read_ms": reply.read_ms, "ask_ms": reply.total_ms}));
+    let undone = self.put(c, &t.want);
+    c.draft = Some(Draft::new(lv.n, &t.want, &c.steps));
+    let about = json!({"p": t.pause, "silence": silence, "read_ms": t.read_ms, "ask_ms": t.ask_ms});
+    self.say_acted(c, lv, last0, &t.heard, undone, about);
     Ok(())
   }
 
-  /// Quiet after a draft: do what had to wait, and check the words for a correction.
-  fn reconsider(
-    &mut self,
-    c: &mut Command,
-    lv: &mut Levels,
-    source: &mut dyn Source,
-  ) -> Result<()> {
-    let silence = lv.silence();
-    let Some(d) = &mut c.draft else { return Ok(()) };
-    if silence >= CLICK && !d.unchecked {
-      self.actions.run(std::mem::take(&mut d.clicks));
+  /// Quiet after a draft: do what had to wait for that.
+  fn quiet(&mut self, c: &mut Command, silence: f32) {
+    let Some(d) = &mut c.draft else { return };
+    if silence >= CLICK {
+      self.actions.run(std::mem::take(&mut d.waiting));
     }
     if d.undo && silence >= FALLBACK {
       d.undo = false;
       self.undo_last();
     }
-    if !d.unchecked || silence < d.check_from {
-      return Ok(());
-    }
-    d.unchecked = false;
-    let done = d.done.clone();
-    let (t, last0) = (Instant::now(), lv.last);
-    let (said, want) = self.check(c, &done, last0, &|| false)?;
-    self.hear(c, lv, source, Duration::ZERO);
-    let ms = t.elapsed().as_secs_f64() * 1000.0;
-    match want {
-      // talking again: the next pause decides
-      Some(want) if lv.last <= last0 + 5 => {
-        let undone = self.put(c, &want);
-        if let Some(d) = &mut c.draft {
-          d.undo = want.iter().any(|w| w.verb == "undo");
-          d.clicks = waiting(&c.steps);
-          d.done = want;
-        }
-        self.say_acted(
-          c,
-          lv,
-          last0,
-          &said,
-          undone,
-          json!({"checked": true, "silence": silence, "ask_ms": ms}),
-        );
-      }
-      _ => self
-        .report
-        .log(json!({"event": "heard", "said": said, "ms": ms})),
-    }
-    Ok(())
-  }
-
-  /// Write down the words, and pick the actions again from those if they hold a correction. Returns both.
-  fn check(
-    &self,
-    c: &Command,
-    done: &[Wish],
-    last: i64,
-    busy: &dyn Fn() -> bool,
-  ) -> Result<(String, Option<Vec<Wish>>)> {
-    let heard = self.engine.ask(
-      &self.write_down,
-      Input::Sound(&c.stream),
-      80,
-      |_| !busy(),
-      |_| !busy(),
-    )?;
-    let said = words::mend(&heard.text.unwrap_or_default());
-    if busy() || !words::believable(&said, (last - c.start) as f32 * 0.01 + 1.0) {
-      return Ok((said, None));
-    }
-    if words::dropped(&said) {
-      return Ok((said, Some(Vec::new())));
-    }
-    let picked = self.engine.ask(
-      &self.system,
-      Input::Text(&said),
-      64,
-      |_| !busy(),
-      |_| !busy(),
-    )?;
-    let want = if busy() {
-      None
-    } else {
-      words::better(&said, parse(&picked.text.unwrap_or_default()), done)
-    };
-    Ok((said, want))
   }
 
   /// Still talking: do the steps they have clearly left behind.
@@ -504,12 +427,15 @@ impl<'a> Listener<'a> {
     let reply = self.engine.ask(
       &self.system,
       Input::Sound(&c.stream),
-      48,
+      LONGEST_ANSWER,
       |_| true,
       |_| true,
     )?;
-    let now = parse(&reply.text.unwrap_or_default());
+    let (heard, now) = answer(&reply.text.unwrap_or_default());
     self.hear(c, lv, source, Duration::ZERO);
+    if words::corrects(&words::mend(&heard)) {
+      return Ok(()); // they are changing their mind
+    }
     let ready = now.len().saturating_sub(1); // the last one may still be growing
     let sure = now
       .iter()
@@ -545,7 +471,7 @@ impl<'a> Listener<'a> {
     self.actions.run(
       fresh
         .iter()
-        .filter(|s| s.wish.verb != "click")
+        .filter(|s| !s.wish.is_final())
         .cloned()
         .collect(),
     );
@@ -580,7 +506,7 @@ impl<'a> Listener<'a> {
   /// The command is over while something still waited for silence.
   fn finish_waiting(&mut self, c: &mut Command) {
     if let Some(d) = &mut c.draft {
-      self.actions.run(std::mem::take(&mut d.clicks));
+      self.actions.run(std::mem::take(&mut d.waiting));
       if std::mem::take(&mut d.undo) {
         self.undo_last();
       }
@@ -604,14 +530,6 @@ impl<'a> Listener<'a> {
       }
     }
   }
-}
-
-fn waiting(steps: &[Arc<Step>]) -> Vec<Arc<Step>> {
-  steps
-    .iter()
-    .filter(|s| s.wish.verb == "click" && !s.did())
-    .cloned()
-    .collect()
 }
 
 fn shorts(steps: &[Arc<Step>]) -> Vec<String> {

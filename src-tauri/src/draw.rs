@@ -11,7 +11,9 @@ use serde_json::json;
 use crate::actions::Pen;
 use crate::engine::{Engine, Input};
 use crate::listener::Report;
+use crate::look::Mark;
 use crate::prompt::DRAW;
+use crate::win::Area;
 
 const MOST: usize = 60;
 
@@ -25,6 +27,11 @@ pub struct Shape {
 pub trait Canvas: Send + Sync {
   fn clear(&self);
   fn add(&self, shape: &Shape);
+  /// a ring around something on that screen
+  fn mark(&self, screen: Area, mark: &Mark);
+  fn say(&self, answer: &str);
+  /// take the rings and the answer away
+  fn wipe(&self);
 }
 
 pub struct Pencil {
@@ -80,6 +87,14 @@ impl Pen for Pencil {
 
   fn clear(&self) {
     self.next();
+  }
+
+  fn say(&self, answer: &str) {
+    self.canvas.say(answer);
+  }
+
+  fn wipe(&self) {
+    self.canvas.wipe();
   }
 }
 

@@ -2,7 +2,10 @@
 
 use uiautomation::controls::ControlType;
 use uiautomation::patterns::*;
-use uiautomation::types::{ElementMode, TextPatternRangeEndpoint, TextUnit, TreeScope, UIProperty};
+use uiautomation::types::{
+  ElementMode, Point, PropertyConditionFlags, TextPatternRangeEndpoint, TextUnit, TreeScope,
+  UIProperty,
+};
 use uiautomation::variants::Variant;
 use uiautomation::{Result, UIAutomation, UIElement};
 
@@ -73,6 +76,46 @@ impl Screen {
       }
     }
     Ok(out)
+  }
+
+  /// The thing with exactly this name, which is quicker to find than all of them.
+  pub fn named(&self, w: Id, name: &str) -> Option<UIElement> {
+    let root = self.0.element_from_handle(w.into()).ok()?;
+    let any_case = Some(PropertyConditionFlags::IgnoreCase);
+    let named = self
+      .0
+      .create_property_condition(UIProperty::Name, Variant::from(name), any_case)
+      .ok()?;
+    let here = self
+      .0
+      .create_property_condition(UIProperty::IsOffscreen, Variant::from(false), None)
+      .ok()?;
+    let mut any = self.is(CLICKABLE[0]).ok()?;
+    for kind in &CLICKABLE[1..] {
+      any = self.0.create_or_condition(any, self.is(*kind).ok()?).ok()?;
+    }
+    let wanted = self.0.create_and_condition(named, here).ok()?;
+    let wanted = self.0.create_and_condition(wanted, any).ok()?;
+    root.find_first(TreeScope::Descendants, &wanted).ok()
+  }
+
+  /// The thing at a place on the desktop, if it can be clicked and has a name.
+  pub fn at(&self, x: i32, y: i32) -> Option<(String, UIElement)> {
+    let walker = self.0.get_control_view_walker().ok()?;
+    let mut e = self.0.element_from_point(Point::new(x, y)).ok()?;
+    let mut inner = String::new(); // the words on a button can belong to a text inside it
+    for _ in 0..6 {
+      let name = tidy(&e.get_name().unwrap_or_default());
+      if CLICKABLE.contains(&e.get_control_type().ok()?) {
+        let name = format!("{name} {inner}").trim().to_owned();
+        return (!name.is_empty()).then_some((name, e));
+      }
+      if inner.is_empty() && name.chars().count() <= 80 {
+        inner = name;
+      }
+      e = walker.get_parent(&e).ok()?;
+    }
+    None
   }
 
   fn is(&self, kind: ControlType) -> Result<uiautomation::core::UICondition> {

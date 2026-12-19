@@ -21,16 +21,19 @@ Run all the checks before a commit. `clips` needs the GPU; compare its score bef
 | --- | --- |
 | `listener.rs` | when to ask the model and when to act: push-to-talk and hands-free |
 | `prompt.rs` | what the model is told |
-| `words.rs` | finding corrections in the written words |
+| `words.rs` | tidying the heard words and finding corrections in them |
 | `engine.rs` | starting Basalt, its web API, `nosedive.json` |
 | `mic.rs` | the microphone, and recordings in its place |
 | `keys.rs` | the user's own hotkeys |
 | `actions.rs` | doing and undoing each action |
 | `win.rs`, `screen.rs`, `eyes.rs` | Windows calls, UI Automation, and watching what is on screen |
+| `look.rs` | the picture of the screen, and the rings, answers and clicks that come from it |
 | `draw.rs` | drawings |
 | `app.rs` | the windows, the tray and the commands the pages use |
 
 The pages are in `src/routes`: `orb` (the core and its label), `sheet` (drawings over the screen) and `settings`. The art and the scripts that make the icon and the sprite sheet are in `tools/art`.
+
+`cargo run --example hands -- "open paint" "left paint"` does actions for real and times them, then undoes them. It moves the windows and the keyboard of whoever is at the PC.
 
 ## Rules
 
@@ -41,5 +44,7 @@ The pages are in `src/routes`: `orb` (the core and its label), `sheet` (drawings
 - Text on screen is short and plain.
 
 ## Demos and tests without a microphone
+
+A `nosedive.json` next to the program (or in the folder you start it from) counts before the one here. Its `browser` is the program to open pages with and its options, so a demo can have a clean profile.
 
 `NOSEDIVE_SOUND` names a WAV file (16 kHz, mono) that plays in place of the microphone. `NOSEDIVE_HOLDS` says when the talk key is held, in seconds: `1.5-4, 9-11`.

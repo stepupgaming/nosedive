@@ -4,22 +4,25 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
+use tauri::{
+  AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WindowEvent,
+};
 
-use crate::actions::Actions;
+use crate::actions::{Actions, Tools};
 use crate::draw::{Canvas, Pencil, Shape};
 use crate::engine::{Config, Engine, Settings};
 use crate::eyes::Eyes;
 use crate::keys::{drop_messages, Claim, Combo};
 use crate::listener::{Listener, Report};
+use crate::look::{Looker, Mark};
 use crate::mic::{Mic, Recording, Script, Source, Talk};
 use crate::prompt::Scene;
-use crate::win;
+use crate::win::{self, Area};
 
 const TOP: i32 = 10;
 
@@ -109,6 +112,10 @@ struct Shown {
 }
 
 impl Shown {
+  fn is(&self, state: &str) -> bool {
+    self.last.lock().unwrap_or_else(PoisonError::into_inner)["state"] == state
+  }
+
   fn set(&self, state: &str, label: &str) {
     let v = json!({"state": state, "label": label});
     *self.last.lock().unwrap_or_else(PoisonError::into_inner) = v.clone();
@@ -152,7 +159,7 @@ impl Report for Shown {
 
   fn log(&self, e: Value) {
     if cfg!(debug_assertions) {
-      eprintln!("{e}");
+      eprintln!("{} {e}", now());
     }
     let last = |key: &str| {
       e[key]
@@ -163,16 +170,24 @@ impl Report for Shown {
     };
     match e["event"].as_str() {
       Some("acted") if e["undo"] == true => self.set("working", "Undo"),
-      Some("acted") => {
-        if let Some(step) = last("steps") {
-          self.set("working", &step);
-        }
-      }
+      Some("acted") => match last("steps") {
+        // the answer itself shows up there
+        Some(step) if step.starts_with("Say ") || self.is("answer") => {}
+        Some(step) if step.starts_with("Look ") => self.set("working", "Looking"),
+        Some(step) => self.set("working", &step),
+        None => {}
+      },
       Some("early") => self.set("working", &last("did").unwrap_or_default()),
       Some("failed") => self.set("failed", e["msg"].as_str().unwrap_or_default()),
       _ => {}
     }
   }
+}
+
+/// The time of day as seconds, to line the log of a demo up with its film.
+fn now() -> String {
+  let since = SystemTime::now().duration_since(UNIX_EPOCH);
+  format!("{:.3}", since.unwrap_or_default().as_secs_f64())
 }
 
 fn sentence(s: &str) -> String {
@@ -181,7 +196,24 @@ fn sentence(s: &str) -> String {
     .map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
 }
 
-struct Sheet(AppHandle);
+struct Sheet(AppHandle, Arc<Shown>);
+
+impl Sheet {
+  /// Over that screen.
+  fn show(&self, screen: Option<Area>) {
+    let Some(w) = self.0.get_webview_window("sheet") else {
+      return;
+    };
+    if let Some(a) = screen {
+      let at = PhysicalPosition::new(a.left, a.top);
+      if w.outer_position().is_ok_and(|now| now != at) {
+        let _ = w.set_position(at);
+        let _ = w.set_size(PhysicalSize::new(a.width(), a.height()));
+      }
+    }
+    let _ = w.show();
+  }
+}
 
 impl Canvas for Sheet {
   fn clear(&self) {
@@ -192,10 +224,21 @@ impl Canvas for Sheet {
   }
 
   fn add(&self, shape: &Shape) {
-    if let Some(w) = self.0.get_webview_window("sheet") {
-      let _ = w.show();
-    }
+    self.show(None);
     let _ = self.0.emit_to("sheet", "shape", shape);
+  }
+
+  fn mark(&self, screen: Area, mark: &Mark) {
+    self.show(Some(screen));
+    let _ = self.0.emit_to("sheet", "mark", mark);
+  }
+
+  fn say(&self, answer: &str) {
+    self.1.set("answer", &sentence(answer));
+  }
+
+  fn wipe(&self) {
+    let _ = self.0.emit_to("sheet", "wipe", ());
   }
 }
 
@@ -270,6 +313,11 @@ fn hands_free(on: bool, control: State<Control>) -> Result<Settings, String> {
 }
 
 #[tauri::command]
+fn look(on: bool, control: State<Control>) -> Result<Settings, String> {
+  control.keys.change(|s| s.look = on)
+}
+
+#[tauri::command]
 fn show_settings(app: AppHandle) {
   open_settings(&app);
 }
@@ -312,10 +360,9 @@ fn script() -> Result<Option<Script>, String> {
   } else {
     Script::parse(&holds).ok_or("NOSEDIVE_HOLDS isn't readable")?
   };
-  Ok(Some(Script {
-    recording: Recording::new(Recording::load(&file)?),
-    holds,
-  }))
+  let recording = Recording::new(Recording::load(&file)?);
+  eprintln!("{} the recording begins", now());
+  Ok(Some(Script { recording, holds }))
 }
 
 /// Listens until it is stopped.
@@ -343,12 +390,16 @@ fn listen(l: &mut Listener, keys: &Arc<Keys>) -> Result<(), String> {
 fn work(shown: &Arc<Shown>, stop: &Arc<AtomicBool>, start: &Receiver<()>) -> Result<(), String> {
   shown.set("loading", "Loading Qwen4");
   let engine = Arc::new(Engine::start(&shown.keys.config)?);
-  let pencil = Pencil::new(
-    engine.clone(),
-    Arc::new(Sheet(shown.app.clone())),
-    shown.clone(),
-  );
-  let actions = Actions::start(shown.clone(), Some(Box::new(pencil)))?;
+  let sheet = Arc::new(Sheet(shown.app.clone(), shown.clone()));
+  let keys = shown.keys.clone();
+  let looker = Looker::new(engine.clone(), sheet.clone(), move || keys.settings().look);
+  let tools = Tools {
+    pen: Box::new(Pencil::new(engine.clone(), sheet, shown.clone())),
+    looker: looker.clone(),
+    browser: shown.keys.config.browser.clone(),
+  };
+  let actions = Actions::start(shown.clone(), Some(tools))?;
+  looker.warm(); // the very first picture takes a good ten seconds
   let eyes = Eyes::open();
   loop {
     while start.try_recv().is_ok() {}
@@ -370,6 +421,8 @@ fn work(shown: &Arc<Shown>, stop: &Arc<AtomicBool>, start: &Receiver<()>) -> Res
       stop.clone(),
       Box::new(scene),
     );
+    let glancing = looker.clone();
+    l.glance = Box::new(move || glancing.glance());
     let heard = listen(&mut l, &shown.keys);
     stop.store(true, Ordering::Relaxed);
     match heard {
@@ -386,6 +439,7 @@ fn work(shown: &Arc<Shown>, stop: &Arc<AtomicBool>, start: &Receiver<()>) -> Res
 /// Both hotkeys are claimed here, as long as they are what the settings say.
 fn watch(app: &AppHandle, orb: &WebviewWindow) {
   let (mut through, mut escape, mut escaped, mut switched) = (false, false, None::<Instant>, false);
+  let mut place: Option<(i32, i32)> = None;
   let mut claims: Option<(Combo, Combo, [Claim; 2])> = None;
   loop {
     std::thread::sleep(Duration::from_millis(25));
@@ -425,6 +479,11 @@ fn watch(app: &AppHandle, orb: &WebviewWindow) {
     ) else {
       continue;
     };
+    if *place.get_or_insert((at.x, at.y)) != (at.x, at.y) && !win::mouse_down() {
+      place = Some((at.x, at.y)); // it was dragged there: that's where it lives now
+      win::set_home(at.x, at.y);
+      let _ = control.keys.change(|s| s.orb = place);
+    }
     let x = (p.x - f64::from(at.x) - f64::from(size.width) / 2.0) / scale;
     let y = (p.y - f64::from(at.y)) / scale;
     let pill = f64::from(control.pill.load(Ordering::Relaxed)) / 2.0;
@@ -443,11 +502,21 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
       .ok_or(format!("no {name} window"))
   };
   let (orb, sheet) = (window("orb")?, window("sheet")?);
+  let config = Config::find()?;
+  let moved = config.settings.orb;
   if let Some(screen) = orb.primary_monitor()? {
     let x = screen.position().x + (screen.size().width as i32 - orb.outer_size()?.width as i32) / 2;
     orb.set_position(PhysicalPosition::new(x, screen.position().y + TOP))?;
     sheet.set_position(*screen.position())?;
     sheet.set_size(*screen.size())?;
+  }
+  if let Some((x, y)) = moved {
+    win::set_home(x, y);
+    if let Some(a) = win::home().filter(|a| a.has(x, y)) {
+      orb.set_position(PhysicalPosition::new(x, y))?;
+      sheet.set_position(PhysicalPosition::new(a.left, a.top))?;
+      sheet.set_size(PhysicalSize::new(a.width(), a.height()))?;
+    }
   }
   sheet.set_ignore_cursor_events(true)?;
   orb.show()?;
@@ -455,7 +524,6 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
   let (start, started) = channel();
   let stop = Arc::new(AtomicBool::new(false));
   let last = Mutex::new(json!({"state": "loading", "label": "Loading"}));
-  let config = Config::find()?;
   let now = Mutex::new(config.settings.clone());
   let keys = Arc::new(Keys {
     config,
@@ -512,6 +580,7 @@ pub fn run() {
       settings,
       record_key,
       hands_free,
+      look,
       show_settings
     ])
     .on_window_event(|window, e| {

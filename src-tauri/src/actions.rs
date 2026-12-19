@@ -2,15 +2,19 @@
 //!
 //! - `open <app>`: a Start menu app, by name. Undo closes the window it opened.
 //! - `web <site>`, `search <words>`: a page in a new browser window. Undo closes that window.
-//! - `type <text>`: into the text box in use, and nowhere else. Undo: the same number of backspaces, and only if the same
-//!   box still has the keyboard and the text before the caret is still exactly what was typed.
+//! - `type <text>`: into the text box in use, and nowhere else. Undo takes it out again, and only if the same box still has
+//!   the keyboard and the text before the caret is still exactly what was typed.
 //! - `draw <what>`: over the screen. Undo clears it.
 //! - `show <window>`: to the front. Undo goes back to the one that was there.
+//! - `left`, `right`, `maximize`, `minimize` `<window>`: undo puts it back where it was.
 //! - `close <window>`: out of sight at once, and really closed when the command is settled. Undo brings it back, or opens
 //!   the app again.
 //! - `click <name>`: something in the front window. Never anything that sends, deletes or buys. No undo, so the listener
 //!   waits a little longer before it does this.
-//! - `scroll <way>`, `back`: undo goes the other way.
+//! - `look <task>`: shows Qwen4 the screen, which then points, answers or clicks (see `look`). The same rules hold for such
+//!   a click, and something without a name isn't clicked at all.
+//! - `say <answer>`: on the orb's label.
+//! - `scroll <way>`, `back`, `volume <way>`, `media <key>`: undo goes the other way.
 //!
 //! Nothing here presses Enter. A window is asked to close, never killed, so an app with unsaved work can still ask about
 //! it. Terminals are left alone: a job may be running there.
@@ -25,16 +29,21 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Value};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_CONTROL, VK_SHIFT};
+use uiautomation::UIElement;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+  VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+  VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+};
 
 use crate::listener::Report;
+use crate::look::Looker;
 use crate::screen::{self, Screen, TextBox};
-use crate::win::{self, squash, Id, BROWSERS};
+use crate::win::{self, squash, Id, Place, BROWSERS};
 use crate::words::{ratio, same};
 
-const VERBS: [&str; 12] = [
-  "open", "web", "search", "type", "draw", "close", "show", "click", "scroll", "back", "undo",
-  "none",
+const VERBS: [&str; 20] = [
+  "open", "web", "search", "type", "draw", "close", "show", "left", "right", "maximize",
+  "minimize", "click", "scroll", "back", "volume", "media", "look", "say", "undo", "none",
 ];
 const TERMINALS: [&str; 8] = [
   "windowsterminal.exe",
@@ -46,7 +55,7 @@ const TERMINALS: [&str; 8] = [
   "wsl.exe",
   "mintty.exe",
 ];
-const KEY_GAP: Duration = Duration::from_millis(12); // Windows 11's Notepad loses some keys at 4 ms
+const AT_ONCE: usize = 40; // letters sent in one go
 const SLOW_GAP: Duration = Duration::from_millis(35);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -57,7 +66,7 @@ macro_rules! re {
 }
 re!(
   SITE,
-  r"^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?:/[a-z0-9._~/-]*)?$"
+  r"(?i)^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?:/[a-z0-9._~/%@+-]*)?(?:\?[a-z0-9._~/%@+=&,:-]*)?$"
 );
 re!(
   NOT_APPS,
@@ -87,12 +96,17 @@ impl Wish {
   }
 
   pub fn same(&self, other: &Self) -> bool {
-    same(std::slice::from_ref(self), std::slice::from_ref(other), 1.0)
+    same(self, other)
   }
 
   /// May it be done while the speaker is still busy with the next step?
   pub fn can_be_early(&self) -> bool {
     matches!(self.verb, "open" | "web" | "search" | "draw" | "show")
+  }
+
+  /// Can't be taken back, or may lead to something that can't.
+  pub fn is_final(&self) -> bool {
+    matches!(self.verb, "click" | "look")
   }
 
   pub fn short(&self) -> String {
@@ -146,6 +160,7 @@ enum Undo {
     window: Option<Id>,
   },
   Front(Id),
+  Moved(Id, Place),
   Closing(Closing),
   Closed(Closing),
   ClosedPage(Id),
@@ -155,6 +170,8 @@ enum Undo {
     text: String,
   },
   Drawn,
+  Looked,
+  Keys(VIRTUAL_KEY, usize),
   Scrolled {
     window: Id,
     notches: i32,
@@ -174,9 +191,16 @@ struct Closing {
 /// How a window was made, so it can be made again.
 #[derive(Clone)]
 struct Made {
-  command: Vec<String>,
+  start: Start,
   what: String,
   owner: Owner,
+}
+
+#[derive(Clone)]
+enum Start {
+  /// something in the Start menu, by its id
+  App(String),
+  Program(Vec<String>),
 }
 
 /// How to tell that a new window is the one.
@@ -233,6 +257,17 @@ impl Step {
 pub trait Pen: Send {
   fn draw(&self, what: &str);
   fn clear(&self);
+  fn say(&self, answer: &str);
+  /// take an answer, and the rings that came with it, away
+  fn wipe(&self);
+}
+
+/// What the actions work with.
+pub struct Tools {
+  pub pen: Box<dyn Pen>,
+  pub looker: Arc<Looker>,
+  /// the browser to use instead of the default one: the program, then anything it needs to be told
+  pub browser: Vec<String>,
 }
 
 struct App {
@@ -249,17 +284,15 @@ enum Job {
 /// Runs steps one at a time on a thread of its own, so a slow app never holds up the listening.
 pub struct Actions {
   jobs: Sender<Job>,
-  apps: Arc<HashMap<String, App>>,
 }
 
 impl Actions {
-  /// Without a pen nothing is done for real: every step only counts as done.
-  pub fn start(report: Arc<dyn Report>, pen: Option<Box<dyn Pen>>) -> Result<Self, String> {
-    let apps = Arc::new(start_menu()?);
+  /// Without tools nothing is done for real: every step only counts as done.
+  pub fn start(report: Arc<dyn Report>, tools: Option<Tools>) -> Result<Self, String> {
+    let apps = start_menu()?;
     let (jobs, todo) = channel();
-    let mine = apps.clone();
     std::thread::spawn(move || {
-      let Some(pen) = pen else {
+      let Some(tools) = tools else {
         for job in todo {
           if let Job::Do(s) = job {
             s.done(Undo::Nothing);
@@ -270,9 +303,14 @@ impl Actions {
       match Screen::new() {
         Ok(screen) => Worker {
           screen,
-          pen,
-          apps: mine,
-          browser: default_browser(),
+          pen: tools.pen,
+          looker: tools.looker,
+          apps,
+          browser: if tools.browser.is_empty() {
+            default_browser().into_iter().collect()
+          } else {
+            tools.browser
+          },
           fresh: HashSet::new(),
           made: HashMap::new(),
           later: HashMap::new(),
@@ -283,11 +321,7 @@ impl Actions {
         ),
       }
     });
-    Ok(Self { jobs, apps })
-  }
-
-  pub fn app_names(&self) -> Vec<String> {
-    self.apps.values().map(|a| a.name.clone()).collect()
+    Ok(Self { jobs })
   }
 
   pub fn run(&self, steps: Vec<Arc<Step>>) {
@@ -372,8 +406,9 @@ type Told = Result<String, String>;
 struct Worker {
   screen: Screen,
   pen: Box<dyn Pen>,
-  apps: Arc<HashMap<String, App>>,
-  browser: Option<String>,
+  looker: Arc<Looker>,
+  apps: HashMap<String, App>,
+  browser: Vec<String>,
   /// windows this program opened and hasn't typed in yet
   fresh: HashSet<Id>,
   made: HashMap<Id, Made>,
@@ -417,15 +452,16 @@ impl Worker {
         self.launch(s, made)
       }
       "web" => {
-        let lower = arg.to_lowercase();
-        let site = lower
+        let site = arg
           .trim_matches([' ', '.', '/'])
           .trim_start_matches("https://")
-          .trim_start_matches("http://");
-        if !SITE.is_match(site) {
+          .trim_start_matches("http://")
+          .replace(' ', "+");
+        if !SITE.is_match(&site) {
           return Err(format!("“{arg}” isn't a web address"));
         }
-        self.page(s, &format!("https://{site}"), site.to_owned())
+        let name = site.split(['/', '?']).next().unwrap_or_default();
+        self.page(s, &format!("https://{site}"), name.to_owned())
       }
       "search" => {
         let words: String = arg.chars().take(200).collect();
@@ -448,6 +484,28 @@ impl Worker {
         }
         s.done(Undo::Front(was));
         Ok(format!("Switched to {name}"))
+      }
+      "left" | "right" | "maximize" | "minimize" => self.move_window(s, arg),
+      "volume" | "media" => {
+        let way = arg.to_lowercase();
+        let (key, back, times) = match way.as_str() {
+          "up" => (VK_VOLUME_UP, VK_VOLUME_DOWN, 8),
+          "down" => (VK_VOLUME_DOWN, VK_VOLUME_UP, 8),
+          "mute" | "unmute" => (VK_VOLUME_MUTE, VK_VOLUME_MUTE, 1),
+          "next" => (VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, 1),
+          "previous" => (VK_MEDIA_PREV_TRACK, VK_MEDIA_NEXT_TRACK, 1),
+          "pause" | "play" => (VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PLAY_PAUSE, 1),
+          _ => return Err(format!("I can't do that with the {}", s.wish.verb)),
+        };
+        win::press_times(key, times);
+        s.done(Undo::Keys(back, times));
+        Ok(s.wish.short())
+      }
+      "look" => self.look(s, arg),
+      "say" => {
+        self.pen.say(arg);
+        s.done(Undo::Looked);
+        Ok(arg.to_owned())
       }
       "close" => self.close(s, arg),
       "click" => self.click(s, arg),
@@ -508,6 +566,19 @@ impl Worker {
       }
       Undo::Front(w) if win::exists(w) && win::bring(w) => "Went back to the window before".into(),
       Undo::Front(_) => "The window before that is gone".into(),
+      Undo::Moved(w, place) if win::exists(w) && win::put_back(w, &place) => {
+        win::bring(w);
+        "Put it back".into()
+      }
+      Undo::Moved(..) => "That window is gone".into(),
+      Undo::Looked => {
+        self.pen.wipe();
+        "Took the answer away".into()
+      }
+      Undo::Keys(key, times) => {
+        win::press_times(key, times);
+        "Changed it back".into()
+      }
       Undo::Closing(c) => {
         if !win::exists(c.window) {
           return format!("{} is gone already", c.name);
@@ -571,7 +642,7 @@ impl Worker {
   fn find_app(&self, name: &str) -> Option<&App> {
     let lower = name.to_lowercase();
     let n = APP_EXTRA.replace_all(lower.trim_matches([' ', '.']), "");
-    let exe = file_name(self.browser.as_deref().unwrap_or_default());
+    let exe = file_name(self.browser.first().map_or("", String::as_str));
     let q = match &*n {
       "browser" | "web browser" => squash(BROWSERS.get(exe.as_str())?),
       "chrome" => "googlechrome".into(),
@@ -590,20 +661,21 @@ impl Worker {
   }
 
   fn page(&mut self, s: &Step, url: &str, what: String) -> Told {
-    let Some(browser) = &self.browser else {
+    let Some(program) = self.browser.first() else {
       return Err("I don't know how to open a new window in your default browser".into());
     };
-    let exe = file_name(browser);
+    let exe = file_name(program);
     let flag = if exe == "firefox.exe" {
       "-new-window"
     } else {
       "--new-window"
     };
-    let command = vec![browser.clone(), flag.into(), url.into()];
+    let mut command = self.browser.clone();
+    command.extend([flag.into(), url.into()]);
     self.launch(
       s,
       Made {
-        command,
+        start: Start::Program(command),
         what,
         owner: Owner::Browser(exe),
       },
@@ -611,7 +683,13 @@ impl Worker {
   }
 
   fn launch(&mut self, s: &Step, made: Made) -> Told {
+    let was = win::front();
     let (before, window) = self.start_window(made.clone(), || s.cancelled())?;
+    if let Some(w) = window.filter(|w| before.contains(w)) {
+      // it was open already and only came to the front
+      s.done(Undo::Front(was));
+      return Ok(format!("Switched to {}", win::label(w)));
+    }
     let told = format!("Opened {}", made.what);
     s.done(Undo::Opened {
       made,
@@ -621,19 +699,27 @@ impl Worker {
     Ok(told)
   }
 
+  /// The windows there were before, and the one that came up.
   fn start_window(
     &mut self,
     made: Made,
     stop: impl Fn() -> bool,
   ) -> Result<(HashSet<Id>, Option<Id>), String> {
     let before = win::visible();
-    Command::new(&made.command[0])
-      .args(&made.command[1..])
-      .creation_flags(CREATE_NO_WINDOW)
-      .spawn()
-      .map_err(|e| format!("{} didn't start: {e}", made.what))?;
+    let started = match &made.start {
+      Start::App(id) => win::open_app(id),
+      Start::Program(command) => Command::new(&command[0])
+        .args(&command[1..])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok(),
+    };
+    if !started {
+      return Err(format!("{} didn't start", made.what));
+    }
     let window = new_window(&made, &before, stop);
-    if let Some(w) = window {
+    if let Some(w) = window.filter(|w| !before.contains(w)) {
+      win::bring_home(w);
       win::bring(w);
       self.fresh.insert(w);
       self.made.insert(w, made);
@@ -643,11 +729,36 @@ impl Worker {
 
   // --- windows that are open
 
+  fn move_window(&self, s: &Step, arg: &str) -> Told {
+    let open = win::open();
+    let (w, name) = open_window(arg, &open, 1)?;
+    let was = win::place(w);
+    let verb = s.wish.verb;
+    let moved = match verb {
+      "left" | "right" => win::bring(w) && win::half(w, verb == "left"),
+      "maximize" => {
+        win::restore(w, true);
+        win::bring(w)
+      }
+      _ => {
+        win::minimise(w);
+        true
+      }
+    };
+    if !moved {
+      return Err(format!("Windows wouldn't let me move {name}"));
+    }
+    s.done(Undo::Moved(w, was));
+    Ok(match verb {
+      "left" | "right" => format!("Put {name} on the {verb}"),
+      "maximize" => format!("Made {name} fill the screen"),
+      _ => format!("Put {name} away"),
+    })
+  }
+
   fn close(&self, s: &Step, arg: &str) -> Told {
     let open = win::open();
-    let (w, name) = win::find(arg, &open, 2)
-      .cloned()
-      .ok_or_else(|| format!("No open window looks like “{arg}”"))?;
+    let (w, name) = open_window(arg, &open, 2)?;
     let exe = win::exe(w);
     if TERMINALS.contains(&exe.as_str()) && !self.made.contains_key(&w) {
       return Err(format!("{name} is a terminal and something may be running in it, so please close that one yourself"));
@@ -706,18 +817,43 @@ impl Worker {
   }
 
   fn click(&self, s: &Step, arg: &str) -> Told {
-    let things = self
-      .screen
-      .clickable(win::front())
-      .map_err(|e| format!("I can't see what's in this window: {e}"))?;
-    let (name, thing) = screen::find(arg, things)
-      .ok_or_else(|| format!("I don't see “{arg}” in the front window"))?;
-    if FINAL.is_match(&name) {
+    let found = match self.screen.named(win::front(), arg) {
+      Some(thing) => Some((arg.to_owned(), thing)),
+      None => {
+        let things = self
+          .screen
+          .clickable(win::front())
+          .map_err(|e| format!("I can't see what's in this window: {e}"))?;
+        screen::find(arg, things)
+      }
+    };
+    let (name, thing) = found.ok_or_else(|| format!("I don't see “{arg}” in the front window"))?;
+    Self::click_on(s, &name, &thing)
+  }
+
+  fn look(&self, s: &Step, task: &str) -> Told {
+    let found = self.looker.look(task, || s.cancelled())?;
+    if let Some((x, y)) = found.click {
+      let (name, thing) = self
+        .screen
+        .at(x, y)
+        .ok_or("I can't tell what that is, so please click it yourself")?;
+      return Self::click_on(s, &name, &thing);
+    }
+    if found.said.is_none() && found.marks == 0 {
+      return Err("I don't see that on the screen".into());
+    }
+    s.done(Undo::Looked);
+    Ok(found.said.unwrap_or_else(|| "Here".into()))
+  }
+
+  fn click_on(s: &Step, name: &str, thing: &UIElement) -> Told {
+    if FINAL.is_match(name) {
       return Err(format!(
         "“{name}” can't be taken back, so please click that one yourself"
       ));
     }
-    screen::click(&thing).map_err(|e| format!("“{name}” didn't react to the click: {e}"))?;
+    screen::click(thing).map_err(|e| format!("“{name}” didn't react to the click: {e}"))?;
     s.done(Undo::Say("A click can't be taken back".into()));
     Ok(format!("Clicked {name}"))
   }
@@ -738,7 +874,7 @@ impl Worker {
       if Instant::now() > end {
         return Err("No text box is selected, so I typed nothing".into());
       }
-      std::thread::sleep(Duration::from_millis(100));
+      std::thread::sleep(Duration::from_millis(15));
     };
     let window = win::front();
     if self.fresh.remove(&window)
@@ -764,26 +900,32 @@ impl Worker {
     };
     let mut typed = String::new();
     let mut blocked = false;
-    for c in text.chars() {
-      if win::front() != window || s.cancelled() {
-        break;
+    if let Some(edit) = win::edit_box() {
+      win::insert(edit, 0, &text);
+      typed = text;
+    } else {
+      let letters: Vec<char> = text.chars().collect();
+      for some in letters.chunks(AT_ONCE) {
+        if win::front() != window || s.cancelled() {
+          break;
+        }
+        let some: String = some.iter().collect();
+        if !win::type_text(&some) {
+          blocked = true;
+          break;
+        }
+        typed.push_str(&some);
       }
-      if !win::type_char(c) {
-        blocked = true;
-        break;
-      }
-      typed.push(c);
-      std::thread::sleep(KEY_GAP);
-    }
-    if let Some(before) = before.filter(|_| !blocked) {
-      self.mend_typing(s, window, &text_box, &before, &typed);
     }
     let told = format!("Typed “{}”", typed.trim());
     s.done(Undo::Typed {
       window,
-      text_box: text_box.id,
-      text: typed,
+      text_box: text_box.id.clone(),
+      text: typed.clone(),
     });
+    if let Some(before) = before.filter(|_| !blocked) {
+      self.mend_typing(s, window, &text_box, &before, &typed);
+    }
     if blocked {
       return Err("Windows blocked the typing. That window may run as administrator".into());
     }
@@ -800,8 +942,8 @@ impl Worker {
     let reach = before.chars().count() + typed.chars().count();
     for _ in 0..2 {
       let mut there = String::new();
-      for _ in 0..8 {
-        std::thread::sleep(Duration::from_millis(50)); // the last keys may still be landing
+      for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(10)); // the last keys may still be landing
         let Some(now) = b.before_caret(reach) else {
           return;
         };
@@ -856,14 +998,12 @@ impl Worker {
       if Instant::now() > end {
         return "The text has been changed since, so I left it alone".into();
       }
-      std::thread::sleep(Duration::from_millis(50));
+      std::thread::sleep(Duration::from_millis(10));
     }
-    for _ in 0..n {
-      if win::front() != window {
-        return "Another window came up, so some of the text is still there".into();
-      }
-      win::press(VK_BACK);
-      std::thread::sleep(KEY_GAP);
+    if let Some(edit) = win::edit_box() {
+      win::insert(edit, n, "");
+    } else {
+      win::press_times(VK_BACK, n);
     }
     "Took the text back".into()
   }
@@ -886,25 +1026,43 @@ fn lost<'a>(there: &str, before: &str, typed: &'a str) -> Option<(usize, &'a str
   Some((got[same..].chars().count(), &typed[same..]))
 }
 
+/// The open window meant by a name; "this" is the one in front.
+fn open_window(name: &str, open: &[(Id, String)], least: u8) -> Result<(Id, String), String> {
+  let found = if matches!(name.to_lowercase().as_str(), "this" | "this window" | "it") {
+    open.first()
+  } else {
+    win::find(name, open, least)
+  };
+  found
+    .cloned()
+    .ok_or_else(|| format!("No open window looks like “{name}”"))
+}
+
 fn app_window(a: &App) -> Made {
   Made {
-    command: vec!["explorer.exe".into(), format!(r"shell:AppsFolder\{}", a.id)],
+    start: Start::App(a.id.clone()),
     what: a.name.clone(),
     owner: Owner::App(squash(&a.name)),
   }
 }
 
-/// The window that came up for it, within 8 seconds.
+/// The window that came up for it, within 8 seconds. An app that was running already may only show the one it has.
 fn new_window(made: &Made, before: &HashSet<Id>, stop: impl Fn() -> bool) -> Option<Id> {
-  let end = Instant::now() + Duration::from_secs(8);
-  while Instant::now() < end && !stop() {
-    if let Some(w) = win::visible()
+  let began = Instant::now();
+  let app = matches!(made.owner, Owner::App(_));
+  while began.elapsed() < Duration::from_secs(8) && !stop() {
+    let now = win::visible();
+    if let Some(w) = now
       .into_iter()
       .find(|w| !before.contains(w) && made.owner.has(*w))
     {
       return Some(w);
     }
-    std::thread::sleep(Duration::from_millis(50));
+    let front = win::front();
+    if app && began.elapsed() > Duration::from_millis(900) && made.owner.has(front) {
+      return Some(front);
+    }
+    std::thread::sleep(Duration::from_millis(10));
   }
   None
 }
@@ -933,6 +1091,26 @@ mod tests {
       ["open excel", "search pizza near me", "undo"]
     );
     assert!(parse("open").is_empty());
+  }
+
+  #[test]
+  fn knows_web_addresses() {
+    for site in [
+      "ebay.com",
+      "youtube.com/results?search_query=lo-fi+beats",
+      "en.wikipedia.org/wiki/Eiffel_Tower",
+    ] {
+      assert!(SITE.is_match(site), "{site}");
+    }
+    for other in [
+      "file:///c:/",
+      "a b.com",
+      "youtube",
+      "x.com/\"--flag",
+      "--flag=x.com",
+    ] {
+      assert!(!SITE.is_match(other), "{other}");
+    }
   }
 
   #[test]

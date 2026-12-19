@@ -17,6 +17,9 @@ pub struct Config {
   pub model: PathBuf,
   #[serde(default = "default_port")]
   pub port: u16,
+  /// opens web pages instead of the default browser: the program, then anything it needs to be told
+  #[serde(default)]
+  pub browser: Vec<String>,
   #[serde(default, flatten)]
   pub settings: Settings,
   #[serde(skip)]
@@ -33,6 +36,10 @@ pub struct Settings {
   pub switch_key: String,
   /// listen all the time, without a key
   pub hands_free: bool,
+  /// may look at the screen
+  pub look: bool,
+  /// where the user put the orb
+  pub orb: Option<(i32, i32)>,
 }
 
 impl Default for Settings {
@@ -41,6 +48,8 @@ impl Default for Settings {
       talk_key: "Right Ctrl".into(),
       switch_key: "Ctrl+Shift+Space".into(),
       hands_free: false,
+      look: true,
+      orb: None,
     }
   }
 }
@@ -92,6 +101,8 @@ pub enum Input<'a> {
   /// everything said so far in a live stream
   Sound(&'a str),
   Text(&'a str),
+  /// a picture as a data address, and a question about it
+  Picture(&'a str, &'a str),
 }
 
 #[derive(Default, Debug, Clone)]
@@ -156,12 +167,20 @@ impl Engine {
     ))
   }
 
-  fn hears(&self) -> bool {
+  fn status(&self) -> Option<Value> {
     let status = self.http.get(format!("{}/v1/status", self.base)).call();
-    status
-      .ok()
-      .and_then(|mut r| r.body_mut().read_json::<Value>().ok())
-      .is_some_and(|v| v["audio"]["loaded"] == true)
+    status.ok()?.body_mut().read_json().ok()
+  }
+
+  fn hears(&self) -> bool {
+    self.status().is_some_and(|v| v["audio"]["loaded"] == true)
+  }
+
+  /// Can it be shown pictures?
+  pub fn sees(&self) -> bool {
+    self
+      .status()
+      .is_some_and(|v| v["vision"]["available"] == true)
   }
 
   /// Begin a new spoken command; returns the stream's name.
@@ -223,6 +242,10 @@ impl Engine {
         true,
       ),
       Input::Text(t) => (json!(t), false),
+      Input::Picture(url, t) => (
+        json!([{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": t}]),
+        false,
+      ),
     };
     let mut body = json!({
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
@@ -315,6 +338,8 @@ fn launch(config: &Config) -> Result<(Child, Job)> {
     ])
     // one for listening, one for drawing at the same time
     .args(["--max-running", "2"])
+    // so it can be shown the screen
+    .args(["--vision", "dynamic", "--media-cache"])
     .current_dir(
       config
         .basalt

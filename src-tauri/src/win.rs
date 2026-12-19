@@ -2,13 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+  DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::{
   GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
   PROCESS_QUERY_LIMITED_INFORMATION,
@@ -239,9 +243,227 @@ pub fn bring(w: Id) -> bool {
     }
     press(VIRTUAL_KEY(0xE8));
     let _ = unsafe { SetForegroundWindow(hwnd(w)) };
-    std::thread::sleep(Duration::from_millis(50));
+    if wait(Duration::from_millis(50), || front() == w) {
+      return true;
+    }
   }
-  front() == w
+  false
+}
+
+/// Waits until something is so, looking often.
+pub fn wait(longest: Duration, so: impl Fn() -> bool) -> bool {
+  let end = Instant::now() + longest;
+  loop {
+    if so() {
+      return true;
+    }
+    if Instant::now() >= end {
+      return false;
+    }
+    std::thread::sleep(Duration::from_millis(3));
+  }
+}
+
+// --- screens, and where windows are on them
+
+/// A place on the desktop, in pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Area {
+  pub left: i32,
+  pub top: i32,
+  pub right: i32,
+  pub bottom: i32,
+}
+
+impl Area {
+  pub fn width(&self) -> i32 {
+    self.right - self.left
+  }
+
+  pub fn height(&self) -> i32 {
+    self.bottom - self.top
+  }
+
+  pub fn has(&self, x: i32, y: i32) -> bool {
+    (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+  }
+}
+
+impl From<RECT> for Area {
+  fn from(r: RECT) -> Self {
+    Self {
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+    }
+  }
+}
+
+/// The screen the orb is on. New windows go there.
+static HOME: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_home(x: i32, y: i32) {
+  let m = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+  HOME.store(m.0 as isize, Ordering::Relaxed);
+}
+
+/// A screen's whole area, and the part without the taskbar.
+fn areas(m: HMONITOR) -> (Area, Area) {
+  let mut info = MONITORINFO {
+    cbSize: size_of::<MONITORINFO>() as u32,
+    ..Default::default()
+  };
+  let _ = unsafe { GetMonitorInfoW(m, &mut info) };
+  (info.rcMonitor.into(), info.rcWork.into())
+}
+
+fn monitor_of(w: Id) -> HMONITOR {
+  unsafe { MonitorFromWindow(hwnd(w), MONITOR_DEFAULTTOPRIMARY) }
+}
+
+pub fn screen_of(w: Id) -> Area {
+  areas(monitor_of(w)).0
+}
+
+pub fn home() -> Option<Area> {
+  let m = HOME.load(Ordering::Relaxed);
+  (m != 0).then(|| areas(HMONITOR(m as *mut c_void)).0)
+}
+
+/// Where a window is and how it is shown, to put it back later.
+pub type Place = WINDOWPLACEMENT;
+
+pub fn place(w: Id) -> Place {
+  let mut p = WINDOWPLACEMENT {
+    length: size_of::<WINDOWPLACEMENT>() as u32,
+    ..Default::default()
+  };
+  let _ = unsafe { GetWindowPlacement(hwnd(w), &mut p) };
+  p
+}
+
+pub fn put_back(w: Id, p: &Place) -> bool {
+  unsafe { SetWindowPlacement(hwnd(w), p).is_ok() }
+}
+
+/// Make a window's visible edges fill an area.
+fn fit(w: Id, to: Area) -> bool {
+  if maximised(w) || unsafe { IsIconic(hwnd(w)).as_bool() } {
+    restore(w, false);
+  }
+  // Windows draws most windows a few pixels smaller than they say they are
+  let (mut says, mut seen) = (RECT::default(), RECT::default());
+  unsafe {
+    if GetWindowRect(hwnd(w), &mut says).is_err() {
+      return false;
+    }
+    let size = size_of::<RECT>() as u32;
+    let edges = (&raw mut seen).cast();
+    if DwmGetWindowAttribute(hwnd(w), DWMWA_EXTENDED_FRAME_BOUNDS, edges, size).is_err() {
+      seen = says;
+    }
+    let (left, top) = (
+      to.left + says.left - seen.left,
+      to.top + says.top - seen.top,
+    );
+    let (right, bottom) = (
+      to.right + says.right - seen.right,
+      to.bottom + says.bottom - seen.bottom,
+    );
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    SetWindowPos(hwnd(w), None, left, top, right - left, bottom - top, flags).is_ok()
+  }
+}
+
+/// The left or right half of the screen a window is on.
+pub fn half(w: Id, left: bool) -> bool {
+  let mut a = areas(monitor_of(w)).1;
+  let middle = (a.left + a.right) / 2;
+  if left {
+    a.right = middle;
+  } else {
+    a.left = middle;
+  }
+  fit(w, a)
+}
+
+/// A window that came up on another screen than the orb's goes to the orb's, in the middle.
+pub fn bring_home(w: Id) {
+  let home = HMONITOR(HOME.load(Ordering::Relaxed) as *mut c_void);
+  if home.0.is_null() || monitor_of(w) == home {
+    return;
+  }
+  let big = maximised(w);
+  if big {
+    restore(w, false);
+  }
+  let mut r = RECT::default();
+  if unsafe { GetWindowRect(hwnd(w), &mut r) }.is_err() {
+    return;
+  }
+  let (r, a) = (Area::from(r), areas(home).1);
+  let (wide, high) = (r.width().min(a.width()), r.height().min(a.height()));
+  let (x, y) = (
+    a.left + (a.width() - wide) / 2,
+    a.top + (a.height() - high) / 2,
+  );
+  let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+  let _ = unsafe { SetWindowPos(hwnd(w), None, x, y, wide, high, flags) };
+  if big {
+    let _ = unsafe { ShowWindow(hwnd(w), SW_MAXIMIZE) };
+  }
+}
+
+/// A picture of part of the desktop, scaled to `w` by `h`: red, green and blue for each dot.
+pub fn picture(a: Area, w: u32, h: u32) -> Option<Vec<u8>> {
+  let mut bgra = vec![0u8; (w * h * 4) as usize];
+  // SAFETY: every handle made here is let go of here, and `bgra` has room for exactly the rows asked for.
+  let ok = unsafe {
+    let desktop = GetDC(None);
+    let copy = CreateCompatibleDC(Some(desktop));
+    let bitmap = CreateCompatibleBitmap(desktop, w as i32, h as i32);
+    let old = SelectObject(copy, bitmap.into());
+    SetStretchBltMode(copy, HALFTONE);
+    let drawn = StretchBlt(
+      copy,
+      0,
+      0,
+      w as i32,
+      h as i32,
+      Some(desktop),
+      a.left,
+      a.top,
+      a.width(),
+      a.height(),
+      SRCCOPY,
+    );
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+      biSize: size_of::<BITMAPINFOHEADER>() as u32,
+      biWidth: w as i32,
+      biHeight: -(h as i32), // from the top down
+      biPlanes: 1,
+      biBitCount: 32,
+      ..Default::default()
+    };
+    SelectObject(copy, old);
+    let rows = GetDIBits(
+      copy,
+      bitmap,
+      0,
+      h,
+      Some(bgra.as_mut_ptr().cast()),
+      &mut info,
+      DIB_RGB_COLORS,
+    );
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(copy);
+    ReleaseDC(None, desktop);
+    drawn.as_bool() && rows == h as i32
+  };
+  let rgb = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]);
+  ok.then(|| rgb.collect())
 }
 
 /// Ask a window to close. An app with unsaved work can still say no.
@@ -265,7 +487,6 @@ pub fn go(w: Id, back: bool) {
 
 /// Turn the mouse wheel over the middle of a window; down is negative.
 pub fn wheel(w: Id, notches: i32) {
-  use windows::Win32::Foundation::{POINT, RECT};
   let mut r = RECT::default();
   unsafe {
     if GetWindowRect(hwnd(w), &mut r).is_err() {
@@ -360,6 +581,69 @@ pub fn type_char(c: char) -> bool {
 /// Is Esc down right now?
 pub fn escape_down() -> bool {
   unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) as u16 & 0x8000 != 0 }
+}
+
+pub fn mouse_down() -> bool {
+  unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000 != 0 }
+}
+
+/// The text box in use, if it is of the kind Windows itself can put text into.
+pub fn edit_box() -> Option<Id> {
+  let mut info = GUITHREADINFO {
+    cbSize: size_of::<GUITHREADINFO>() as u32,
+    ..Default::default()
+  };
+  unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+  let mut name = [0u16; 64];
+  let n = unsafe { GetClassNameW(info.hwndFocus, &mut name) } as usize;
+  let name = String::from_utf16_lossy(&name[..n]).to_lowercase();
+  (name == "edit" || name.starts_with("richedit")).then_some(info.hwndFocus.0 as Id)
+}
+
+/// Put text where the caret is, all at once, as one step for the box's own undo. `take` characters before it go first.
+pub fn insert(edit: Id, take: usize, text: &str) {
+  const EM_SETSEL: u32 = 0xB1;
+  const EM_REPLACESEL: u32 = 0xC2;
+  let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+  unsafe {
+    if take > 0 {
+      let (_, at) = selection(edit);
+      let from = WPARAM(at.saturating_sub(take));
+      SendMessageW(hwnd(edit), EM_SETSEL, Some(from), Some(LPARAM(at as isize)));
+    }
+    let text = LPARAM(text.as_ptr() as isize);
+    SendMessageW(hwnd(edit), EM_REPLACESEL, Some(WPARAM(1)), Some(text));
+  }
+}
+
+pub fn press_times(vk: VIRTUAL_KEY, times: usize) -> bool {
+  let keys = [key(vk, 0, DOWN), key(vk, 0, KEYEVENTF_KEYUP)];
+  send(&keys.repeat(times))
+}
+
+/// Text as keys that carry the letters themselves, all in one go.
+pub fn type_text(text: &str) -> bool {
+  let keys: Vec<INPUT> = text
+    .encode_utf16()
+    .flat_map(|u| {
+      let up = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      [
+        key(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE),
+        key(VIRTUAL_KEY(0), u, up),
+      ]
+    })
+    .collect();
+  send(&keys)
+}
+
+/// Open something from the Start menu by its id.
+pub fn open_app(id: &str) -> bool {
+  use windows::core::{w, HSTRING};
+  let file = HSTRING::from(format!(r"shell:AppsFolder\{id}"));
+  let code = unsafe {
+    windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL)
+  };
+  code.0 as isize > 32
 }
 
 /// The selection in a classic Windows text box, as two positions.
