@@ -214,7 +214,7 @@
     display: flex;
     gap: 8px;
     align-items: center;
-    max-width: 340px;
+    max-width: 440px;
     min-height: 28px;
     padding: 3px 5px 3px 12px;
     margin-top: -8px;
@@ -234,12 +234,23 @@
     overflow: hidden;
     -webkit-line-clamp: 2;
     line-clamp: 2;
+    text-wrap: balance;
   }
 
   .pill.answer {
-    font-size: 14px;
+    padding: 8px 10px 8px 18px;
+    font-size: 21px;
     font-weight: 600;
     border-color: rgb(255 122 41 / 0.7);
+    border-radius: 22px;
+    animation: arrive 220ms cubic-bezier(0.2, 1.4, 0.4, 1);
+  }
+
+  @keyframes arrive {
+    from {
+      opacity: 0.4;
+      transform: translateY(-8px) scale(0.85);
+    }
   }
 
   .pill.failed {

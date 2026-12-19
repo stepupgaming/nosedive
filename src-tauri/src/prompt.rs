@@ -2,6 +2,7 @@
 //! screen, and what was done last.
 
 use crate::actions::{parse, Wish};
+use crate::words;
 
 pub const RULES: &str = r#"You control the user's computer by voice. Work out what the user wants to happen and reply with the words you heard, as one line that starts with "heard:", and then only actions, one per line, in order:
 open <app>
@@ -95,7 +96,11 @@ pub fn answer(text: &str) -> (String, Vec<Wish>) {
     None => (text, ""),
   };
   match heard.get(..6) {
-    Some(h) if h.eq_ignore_ascii_case("heard:") => (heard[6..].trim().to_owned(), parse(rest)),
+    Some(h) if h.eq_ignore_ascii_case("heard:") => {
+      let heard = heard[6..].trim().to_owned();
+      let wishes = words::look_instead(&heard, parse(rest));
+      (heard, wishes)
+    }
     _ => (String::new(), parse(text)),
   }
 }

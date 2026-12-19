@@ -23,7 +23,7 @@ Everything runs on your own graphics card. [Qwen4-35B-A3B](https://huggingface.c
 | "Turn it down", "Pause", "Next song" | volume and media keys |
 | "I need to do some sums" | works out that you want the calculator |
 | "Open Word, no, Excel" | opens Excel |
-| "Undo that" | takes back the last thing it did |
+| "Undo that" | takes back everything the last command did |
 
 It never presses Enter, and it won't send, delete or buy anything. Closing a window is a normal close, so a program with unsaved work still asks first.
 
@@ -67,7 +67,7 @@ Measured on one PC with an RTX 5060 Ti 16 GB, by playing 117 recorded commands i
 
 "Typical" is the median of each set. The count is strict: 7 of the 18 misses with push-to-talk did something most people would accept, such as a search with the words in another order. The app was tuned on some of these recordings, so your own results may be worse. Looking at the screen adds about half a second.
 
-What it gets wrong most: names that sound alike, and a change of mind that it mishears. Say "undo that" to take the last action back.
+What it gets wrong most: names that sound alike, and a change of mind that it mishears. Say "undo that" to take the last command back.
 
 ## How it works
 

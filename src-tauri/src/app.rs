@@ -487,7 +487,7 @@ fn watch(app: &AppHandle, orb: &WebviewWindow) {
     let x = (p.x - f64::from(at.x) - f64::from(size.width) / 2.0) / scale;
     let y = (p.y - f64::from(at.y)) / scale;
     let pill = f64::from(control.pill.load(Ordering::Relaxed)) / 2.0;
-    let over = x.hypot(y - 42.0) < 37.0 || (x.abs() < pill && (76.0..112.0).contains(&y));
+    let over = x.hypot(y - 42.0) < 37.0 || (x.abs() < pill && (76.0..126.0).contains(&y));
     if through == over {
       through = !over;
       let _ = orb.set_ignore_cursor_events(through);

@@ -158,6 +158,8 @@ enum Undo {
     made: Made,
     before: HashSet<Id>,
     window: Option<Id>,
+    /// the window in front before that
+    was: Id,
   },
   Front(Id),
   Moved(Id, Place),
@@ -397,7 +399,11 @@ fn default_browser() -> Option<String> {
 }
 
 fn file_name(path: &str) -> String {
-  path.rsplit('\\').next().unwrap_or_default().to_lowercase()
+  path
+    .rsplit(['\\', '/'])
+    .next()
+    .unwrap_or_default()
+    .to_lowercase()
 }
 
 /// `Ok` when it was done, `Err` when it wasn't; either way, what to tell the person.
@@ -547,6 +553,7 @@ impl Worker {
         made,
         before,
         window,
+        was,
       } => {
         // taken back before its window came up: wait for it, then close it
         let Some(mut w) = window.or_else(|| new_window(&made, &before, || false)) else {
@@ -561,7 +568,11 @@ impl Worker {
         if !win::exists(w) {
           return format!("{} was closed already", made.what);
         }
+        let in_front = win::front() == w;
         win::ask_to_close(w);
+        if in_front && win::exists(was) {
+          win::bring(was); // or Windows picks one, maybe on another screen
+        }
         format!("Closed {}", made.what)
       }
       Undo::Front(w) if win::exists(w) && win::bring(w) => "Went back to the window before".into(),
@@ -695,6 +706,7 @@ impl Worker {
       made,
       before,
       window,
+      was,
     });
     Ok(told)
   }
@@ -827,7 +839,9 @@ impl Worker {
         screen::find(arg, things)
       }
     };
-    let (name, thing) = found.ok_or_else(|| format!("I don't see “{arg}” in the front window"))?;
+    let Some((name, thing)) = found else {
+      return self.look(s, &format!("click {arg}")); // nothing is called that: look for it
+    };
     Self::click_on(s, &name, &thing)
   }
 

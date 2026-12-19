@@ -60,6 +60,31 @@ pub fn cancels(said: &str) -> bool {
   CANCEL.is_match(said)
 }
 
+/// "Open the green ones": no name on the screen says green, so a click on one is a guess. Look at the screen for it.
+pub fn look_instead(said: &str, mut wishes: Vec<Wish>) -> Vec<Wish> {
+  let words = |t: &str| -> Vec<String> {
+    let t = t.to_lowercase();
+    let all = WORD.find_iter(&t).map(|m| m.as_str().to_owned());
+    all.filter(|w| w.len() > 2 && w != "the").collect()
+  };
+  let heard = words(said);
+  let guess = |w: &Wish| {
+    let name = words(&w.arg);
+    w.verb == "click"
+      && !name.is_empty()
+      && !name
+        .iter()
+        .any(|n| heard.iter().any(|h| ratio(n, h) >= 0.75))
+  };
+  if let Some(i) = wishes.iter().position(guess) {
+    wishes.retain(|w| w.verb != "click");
+    if let Some(look) = Wish::new("look", said) {
+      wishes.insert(i.min(wishes.len()), look);
+    }
+  }
+  wishes
+}
+
 /// Do two actions come down to the same thing?
 pub fn same(a: &Wish, b: &Wish) -> bool {
   let words = |t: &str| {
@@ -104,6 +129,25 @@ pub fn ratio(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn looks_when_no_name_was_said() {
+    let after = |said, answer| {
+      let w = look_instead(said, crate::actions::parse(answer));
+      w.iter().map(Wish::short).collect::<Vec<_>>()
+    };
+    let green = "Nice, open the green ones.";
+    let guess = "click Headphones\nclick Speakers\nclick Help";
+    assert_eq!(after(green, guess), [format!("look {green}")]);
+    assert_eq!(
+      after("Add it to the cart.", "click Add to bag"),
+      ["click Add to bag"]
+    );
+    assert_eq!(
+      after("Go to speakers.", "click Speakers"),
+      ["click Speakers"]
+    );
+  }
 
   #[test]
   fn finds_corrections() {

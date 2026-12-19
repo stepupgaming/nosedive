@@ -64,7 +64,8 @@ pub struct Listener<'a> {
   system: String,
   told: Option<Scene>,
   told_at: Instant,
-  history: Vec<Arc<Step>>,
+  /// what was done, one entry per command
+  history: Vec<Vec<Arc<Step>>>,
 }
 
 /// A command being spoken.
@@ -199,7 +200,7 @@ impl<'a> Listener<'a> {
   fn tell(&mut self) -> Result<()> {
     let mut scene = (self.scene)();
     if scene.recent.is_empty() {
-      let did = self.history.iter().filter(|s| s.did());
+      let did = self.history.iter().flatten().filter(|s| s.did());
       let mut recent: Vec<String> = did.rev().take(4).map(|s| s.wish.short()).collect();
       recent.reverse();
       scene.recent = recent;
@@ -516,17 +517,20 @@ impl<'a> Listener<'a> {
   fn settle(&mut self, c: Command) {
     self.engine.end(&c.stream);
     self.actions.settle(&c.steps);
-    self.history.extend(c.steps);
+    if !c.steps.is_empty() {
+      self.history.push(c.steps);
+    }
     self.told_at = Instant::now() + Duration::from_secs(1); // windows need a moment to open or close
   }
 
+  /// Take back all of the last command that did something.
   fn undo_last(&mut self) {
-    while let Some(s) = self.history.pop() {
-      if s.did() {
+    while let Some(steps) = self.history.pop() {
+      if steps.iter().any(|s| s.did()) {
         self
           .report
-          .log(json!({"event": "undo", "step": s.wish.short()}));
-        return self.actions.undo(&[s]);
+          .log(json!({"event": "undo", "steps": shorts(&steps)}));
+        return self.actions.undo(&steps);
       }
     }
   }
