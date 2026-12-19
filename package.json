@@ -1,0 +1,36 @@
+{
+  "name": "freefall",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "turbo build",
+    "deploy:web": "bun run --cwd apps/web deploy",
+    "dev": "turbo dev",
+    "check": "ultracite check",
+    "fix": "ultracite fix",
+    "clean": "turbo run clean",
+    "typecheck": "turbo typecheck",
+    "shadcn": "bun run --cwd packages/ui shadcn",
+    "tauri": "bun run --cwd apps/native tauri",
+    "web": "bun run --cwd apps/web",
+    "deps:check": "taze -r --maturity-period 2",
+    "deps:update": "taze -r -w -i -I --maturity-period 2"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.16",
+    "@workspace/typescript-config": "workspace:*",
+    "rimraf": "^6.1.4",
+    "taze": "^21.3.0",
+    "turbo": "^2.11.13",
+    "typescript": "^6.0.3",
+    "ultracite": "7.8.3"
+  },
+  "packageManager": "bun@1.4.3",
+  "engines": {
+    "node": ">=22"
+  }
+}
