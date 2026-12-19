@@ -1,33 +1,35 @@
 {
-  "name": "freefall",
+  "name": "nosedive",
   "version": "0.1.0",
+  "type": "module",
   "private": true,
-  "workspaces": [
-    "apps/*",
-    "packages/*"
-  ],
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  },
   "scripts": {
-    "build": "turbo build",
-    "deploy:web": "bun run --cwd apps/web deploy",
-    "dev": "turbo dev",
+    "dev": "vite dev --port 3000 --strictPort",
+    "build": "vite build",
+    "prepare": "svelte-kit sync || echo ''",
     "check": "ultracite check",
     "fix": "ultracite fix",
-    "clean": "turbo run clean",
-    "typecheck": "turbo typecheck",
-    "shadcn": "bun run --cwd packages/ui shadcn",
-    "tauri": "bun run --cwd apps/native tauri",
-    "web": "bun run --cwd apps/web",
-    "deps:check": "taze -r --maturity-period 2",
-    "deps:update": "taze -r -w -i -I --maturity-period 2"
+    "typecheck": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --threshold error",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
+    "@tauri-apps/api": "^2.13.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.4.16",
-    "@workspace/typescript-config": "workspace:*",
-    "rimraf": "^6.1.4",
-    "taze": "^21.3.0",
-    "turbo": "^2.11.13",
+    "@sveltejs/adapter-static": "^4.0.1",
+    "@sveltejs/kit": "^3.5.2",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tauri-apps/cli": "^2.13.1",
+    "svelte": "^5.61.0",
+    "svelte-check": "^4.8.0",
     "typescript": "^6.0.3",
-    "ultracite": "7.8.3"
+    "ultracite": "7.8.3",
+    "vite": "^8.4.2"
   },
   "packageManager": "bun@1.4.3",
   "engines": {

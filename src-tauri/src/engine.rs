@@ -1,0 +1,375 @@
+//! Qwen4 with its ear, through Basalt's web API: sound goes in as it arrives, and text or actions come out.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// `nosedive.json`
+#[derive(Deserialize, Clone, Debug)]
+pub struct Config {
+  pub basalt: PathBuf,
+  pub model: PathBuf,
+  #[serde(default = "default_port")]
+  pub port: u16,
+  #[serde(default, flatten)]
+  pub settings: Settings,
+  #[serde(skip)]
+  file: PathBuf,
+}
+
+/// What the settings window changes.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(default)]
+pub struct Settings {
+  /// held while talking
+  pub talk_key: String,
+  /// turns everything on or off
+  pub switch_key: String,
+  /// listen all the time, without a key
+  pub hands_free: bool,
+}
+
+impl Default for Settings {
+  fn default() -> Self {
+    Self {
+      talk_key: "Right Ctrl".into(),
+      switch_key: "Ctrl+Shift+Space".into(),
+      hands_free: false,
+    }
+  }
+}
+
+fn default_port() -> u16 {
+  8137
+}
+
+impl Config {
+  /// `nosedive.json` from the folder the program is in or started from, or one above it.
+  pub fn find() -> Result<Self> {
+    let starts = [
+      std::env::current_exe().ok(),
+      std::env::current_dir().ok().map(|d| d.join("x")),
+    ];
+    for start in starts.into_iter().flatten() {
+      for dir in start.ancestors().skip(1) {
+        let file = dir.join("nosedive.json");
+        if let Ok(text) = std::fs::read_to_string(&file) {
+          let read = serde_json::from_str::<Self>(&text);
+          return read
+            .map(|c| Self {
+              file: file.clone(),
+              ..c
+            })
+            .map_err(|e| format!("{}: {e}", file.display()));
+        }
+      }
+    }
+    Err("No nosedive.json found. Copy nosedive.example.json to nosedive.json and fill in where Basalt and the model are.".into())
+  }
+
+  /// Write the settings back, leaving the rest of the file as it is.
+  pub fn save(&self, settings: &Settings) -> Result<()> {
+    let read = std::fs::read_to_string(&self.file).map_err(text)?;
+    let mut all: Value = serde_json::from_str(&read).map_err(text)?;
+    if let (Value::Object(all), Ok(Value::Object(new))) = (&mut all, serde_json::to_value(settings))
+    {
+      all.extend(new);
+    }
+    let out = serde_json::to_string_pretty(&all).map_err(text)?;
+    std::fs::write(&self.file, out + "\n").map_err(|e| format!("{}: {e}", self.file.display()))
+  }
+}
+
+/// What the model is asked about.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+  /// everything said so far in a live stream
+  Sound(&'a str),
+  Text(&'a str),
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Reply {
+  /// 0 to 1: how much the sound ends like a finished request
+  pub pause: f32,
+  /// the answer, or `None` when the gate refused it
+  pub text: Option<String>,
+  /// until the pause was judged (or the first word came), and until the end, in ms
+  pub read_ms: f64,
+  pub total_ms: f64,
+}
+
+pub struct Engine {
+  http: ureq::Agent,
+  base: String,
+  started: Option<(Child, Job)>,
+}
+
+impl Engine {
+  /// Use the Basalt that is running on the port, or start one and wait until it can hear.
+  pub fn start(config: &Config) -> Result<Self> {
+    let http = ureq::Agent::config_builder()
+      .http_status_as_error(false)
+      .build()
+      .new_agent();
+    let mut engine = Self {
+      http,
+      base: format!("http://127.0.0.1:{}", config.port),
+      started: None,
+    };
+    if engine.hears() {
+      return Ok(engine);
+    }
+    for file in [&config.basalt, &config.model] {
+      if !file.exists() {
+        return Err(format!(
+          "{} isn't there. Check nosedive.json.",
+          file.display()
+        ));
+      }
+    }
+    engine.started = Some(launch(config)?);
+    let end = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < end {
+      if engine.hears() {
+        return Ok(engine);
+      }
+      if let Some((child, _)) = &mut engine.started {
+        if let Ok(Some(code)) = child.try_wait() {
+          return Err(format!(
+            "Basalt stopped while loading ({code}). See {}",
+            log_file().display()
+          ));
+        }
+      }
+      std::thread::sleep(Duration::from_millis(300));
+    }
+    Err(format!(
+      "Basalt took more than 5 minutes to load. See {}",
+      log_file().display()
+    ))
+  }
+
+  fn hears(&self) -> bool {
+    let status = self.http.get(format!("{}/v1/status", self.base)).call();
+    status
+      .ok()
+      .and_then(|mut r| r.body_mut().read_json::<Value>().ok())
+      .is_some_and(|v| v["audio"]["loaded"] == true)
+  }
+
+  /// Begin a new spoken command; returns the stream's name.
+  pub fn begin(&self) -> Result<String> {
+    let mut r = self
+      .http
+      .post(format!("{}/v1/audio/streams", self.base))
+      .send_json(json!({}))
+      .map_err(text)?;
+    let v: Value = r.body_mut().read_json().map_err(text)?;
+    v["id"]
+      .as_str()
+      .map(str::to_owned)
+      .ok_or_else(|| format!("Basalt opened no stream: {v}"))
+  }
+
+  /// The stream's next samples, 16 kHz.
+  pub fn feed(&self, stream: &str, x: &[f32]) -> Result<()> {
+    let pcm: Vec<u8> = x
+      .iter()
+      .flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+      .collect();
+    let mut r = self
+      .http
+      .post(format!("{}/v1/audio/streams/{stream}", self.base))
+      .content_type("application/octet-stream")
+      .send(&pcm[..])
+      .map_err(text)?;
+    if r.status().is_success() {
+      r.body_mut().read_to_vec().map_err(text)?; // so the connection can be used again
+      Ok(())
+    } else {
+      Err(r.body_mut().read_to_string().map_err(text)?)
+    }
+  }
+
+  pub fn end(&self, stream: &str) {
+    let _ = self
+      .http
+      .post(format!("{}/v1/audio/streams/{stream}/end", self.base))
+      .send_empty();
+  }
+
+  /// Ask, and hand over the answer as it is written. `gate` sees how finished the sound is, and can refuse before
+  /// anything is written; `on_text` gets the answer so far and can stop it. Leaving early stops the engine as well.
+  pub fn ask(
+    &self,
+    system: &str,
+    input: Input,
+    max_tokens: u32,
+    gate: impl Fn(f32) -> bool,
+    mut on_text: impl FnMut(&str) -> bool,
+  ) -> Result<Reply> {
+    let t0 = Instant::now();
+    let ms = || t0.elapsed().as_secs_f64() * 1000.0;
+    let (content, sound) = match input {
+      Input::Sound(id) => (
+        json!([{"type": "audio_stream", "audio_stream": {"id": id}}]),
+        true,
+      ),
+      Input::Text(t) => (json!(t), false),
+    };
+    let mut body = json!({
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+        "max_tokens": max_tokens, "temperature": 0, "stream": true, "enable_thinking": false,
+    });
+    if sound {
+      body["audio_pause"] = json!(true);
+    }
+    let mut r = self
+      .http
+      .post(format!("{}/v1/chat/completions", self.base))
+      .send_json(body)
+      .map_err(text)?;
+    if !r.status().is_success() {
+      return Err(r.body_mut().read_to_string().map_err(text)?);
+    }
+    let mut out = Reply::default();
+    let mut said = String::new();
+    for line in BufReader::new(r.body_mut().as_reader()).lines() {
+      let line = line.map_err(text)?;
+      let Some(data) = line.strip_prefix("data: ") else {
+        continue;
+      };
+      if data == "[DONE]" {
+        break;
+      }
+      let v: Value = serde_json::from_str(data).map_err(text)?;
+      if let Some(e) = v.get("error") {
+        return Err(e.to_string());
+      }
+      if let Some(p) = v["audio_pause"].as_f64() {
+        out.pause = p as f32;
+        out.read_ms = ms();
+        if !gate(out.pause) {
+          out.total_ms = ms();
+          return Ok(out);
+        }
+      }
+      if let Some(t) = v["choices"][0]["delta"]["content"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+      {
+        if out.read_ms == 0.0 {
+          out.read_ms = ms();
+        }
+        said.push_str(t);
+        if !on_text(&said) {
+          break;
+        }
+      }
+    }
+    out.total_ms = ms();
+    out.text = Some(said.trim().to_owned());
+    Ok(out)
+  }
+}
+
+impl Drop for Engine {
+  fn drop(&mut self) {
+    if let Some((mut child, job)) = self.started.take() {
+      drop(job); // ends Basalt and everything it started
+      let _ = child.wait();
+    }
+  }
+}
+
+fn text(e: impl std::fmt::Display) -> String {
+  e.to_string()
+}
+
+pub fn log_file() -> PathBuf {
+  std::env::temp_dir().join("nosedive-basalt.log")
+}
+
+fn launch(config: &Config) -> Result<(Child, Job)> {
+  use std::os::windows::process::CommandExt;
+  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+  let log = std::fs::File::create(log_file()).map_err(text)?;
+  let job = Job::new()?;
+  let child = Command::new(&config.basalt)
+    .args(["serve", "--model"])
+    .arg(&config.model)
+    .args([
+      "--port",
+      &config.port.to_string(),
+      "--kv",
+      "int8",
+      "--max-context",
+      "8192",
+    ])
+    // one for listening, one for drawing at the same time
+    .args(["--max-running", "2"])
+    .current_dir(
+      config
+        .basalt
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new(".")),
+    )
+    .stdin(Stdio::null())
+    .stdout(log.try_clone().map_err(text)?)
+    .stderr(log)
+    .creation_flags(CREATE_NO_WINDOW)
+    .spawn()
+    .map_err(|e| format!("Basalt didn't start: {e}"))?;
+  job.add(&child)?;
+  Ok((child, job))
+}
+
+/// A Windows job: when it closes, even because this program crashed, Basalt and its helpers end with it.
+struct Job(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle may be used and closed from any thread.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+impl Job {
+  fn new() -> Result<Self> {
+    use windows::Win32::System::JobObjects::*;
+    // SAFETY: plain calls with a structure that lives through them.
+    unsafe {
+      let job = CreateJobObjectW(None, None).map_err(text)?;
+      let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+      info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      let size = size_of_val(&info) as u32;
+      SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        (&raw const info).cast(),
+        size,
+      )
+      .map_err(text)?;
+      Ok(Self(job))
+    }
+  }
+
+  fn add(&self, child: &Child) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, System::JobObjects::AssignProcessToJobObject};
+    // SAFETY: the child's handle is open for as long as `child` is.
+    unsafe { AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle())).map_err(text) }
+  }
+}
+
+impl Drop for Job {
+  fn drop(&mut self) {
+    // SAFETY: the handle is ours and closed once.
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+  }
+}

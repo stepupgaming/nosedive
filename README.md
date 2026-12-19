@@ -1,72 +1,84 @@
-# freefall
+<img src="docs/banner.webp" alt="Nosedive. Talk to your PC, it acts as you finish.">
 
-## Getting Started
+# Nosedive
 
-### Prerequisites
+Hold a key, say what you want, let go. Your PC has usually done it within about half a second.
 
-- **[Node.js](https://nodejs.org/)** v22 or higher
-- **[Bun](https://bun.sh/)** v1.2 or higher
-- **[Rust](https://www.rust-lang.org/tools/install)** (latest stable, needed for native builds)
+Everything runs on your own graphics card. [Qwen4-35B-A3B](https://huggingface.co/collections/babybirdprd/qwen4-35b-a3b-speech-input-6b260abf9f37e99b566cde9b) hears your voice directly, so there is no speech-to-text step in between, and your voice never leaves your computer.
 
-> [!NOTE]
-> Building native apps requires additional platform-specific tools (e.g., Xcode, Android Studio, C++ Build Tools).
-> See Tauri's [Prerequisites Guide](https://v2.tauri.app/start/prerequisites/) for details.
+## What you can say
 
-### Development
+| Say | It does |
+| --- | --- |
+| "Open Spotify and the calculator" | opens them, and usually starts on the first while you name the second |
+| "Go to Wikipedia", "Search for flights to Oslo" | opens your browser there |
+| "Type I'm running ten minutes late" | types into the text box you're in |
+| "Click Settings", "Scroll down", "Go back" | works in the window in front |
+| "Show Discord", "Close Notepad" | switches to or closes a window that is open |
+| "Draw a rocket ship flying past the moon" | draws it over your screen |
+| "Open Word, no, Excel" | opens Excel |
+| "Undo that" | takes back the last thing it did |
 
-```bash
-bun install
-bun run dev
-```
+It never presses Enter, and it won't send, delete or buy anything. Closing a window is a normal close, so a program with unsaved work still asks first.
 
-This starts both the web app (Vite prints its local URL) and the native desktop app in parallel.
+## Talking
 
-### Commands
+- **Push-to-talk** is the default. Hold Right Ctrl while you talk. The microphone only records while you hold it.
+- **Your own keys.** Click the dots under the core, or pick Settings in the tray menu. Click a box and press the keys you want. Mouse buttons and combinations work too.
+- **Hands-free** is an experiment, and you can switch it on in the settings. The microphone stays on, and a small trained part judges from your voice whether you're done or just thinking. Sometimes it acts too early, then corrects itself when you go on.
+- Ctrl+Shift+Space turns it on and off. Pressing Esc twice turns it off as well.
 
-```bash
-bun run dev                  # Start all apps in dev mode
-bun run build                # Build everything
-bun run check                # Check formatting and lint rules
-bun run fix                  # Auto-fix formatting and lint issues
-bun run typecheck            # TypeScript validation across all workspaces
-bun run web dev              # Web app only
-bun run tauri dev            # Desktop app only
-bun run tauri android dev    # Android app
-bun run tauri ios dev        # iOS app
-bun run shadcn add           # Add shadcn/ui components to packages/ui
-bun run clean                # Clean all build outputs
-```
+## Setup
 
-### Experimental: FrankenThreeD
+You need Windows 11, an NVIDIA RTX 50 card with 16 GB, 32 GB of RAM (the model uses about 20) and 40 GB free on an SSD.
 
-The native app can run [FrankenThreeD](https://frankenthreed.com/) over its 3D scenes. It's off unless you build with its config, and you install it yourself, under its own licence. Read [the guide](https://sveltyzer.pages.dev/en/docs/guides/frankenthreed) first.
+1. Download the `audio` build of [Basalt](https://github.com/stepupgaming/basalt/releases) and unpack it. This is the engine that runs the model.
+2. Download one of the [model files that can hear](https://huggingface.co/collections/babybirdprd/qwen4-35b-a3b-speech-input-6b260abf9f37e99b566cde9b). It is a single `.basalt` file with Qwen4 and its ear together.
+3. Install [Bun](https://bun.sh) and [Rust](https://rustup.rs), then get Nosedive:
 
-```bash
-bun run tauri build --config src-tauri/tauri.f3d.conf.json
-```
+   ```sh
+   git clone https://github.com/stepupgaming/nosedive
+   cd nosedive
+   bun install
+   cp nosedive.example.json nosedive.json
+   ```
 
-### Monorepo Structure
+4. Open `nosedive.json` and fill in where Basalt and the model file are.
+5. Run `bun run tauri dev`, or `bun run tauri build` for an installer.
 
-```
-apps/
-  web/                → SvelteKit (SSR): web app, landing page, docs
-  native/             → SvelteKit (static) + Tauri 2: desktop and mobile
+Nosedive starts Basalt itself. Loading takes about 20 seconds from a fast SSD.
 
-packages/
-  core/               → Business logic: pages, stores, hooks, providers, config
-  ui/                 → Design system: shadcn/ui primitives, themes, styles
-  i18n/               → Type-safe translations with Paraglide (SSR & static)
-  3d/                 → Optional Threlte 3D scenes
-  typescript-config/  → Shared TypeScript configs
-```
+## How fast, and how often it's right
 
-### Configuration
+Measured on one PC with an RTX 5060 Ti 16 GB, by playing 117 recorded commands in real time and checking what the app decided to do. Many of them are hard on purpose: long pauses, "um", and changes of mind halfway.
 
-Before deploying or sharing your project, update the site metadata (URLs, headline, and description) in:
-`packages/core/src/config/site.ts`
+| Recordings | Ended right | From the end of speech to the final action |
+|---|---|---|
+| A real person, 9 commands | 9 | 0.28 s typical, 0.41 s for the slowest tenth |
+| Generated voices, 108 commands | 82 | 0.30 to 0.43 s typical, 0.5 to 1 s for the slowest tenth |
+| Hands-free, 44 of the hard ones | 36 | 0.64 s typical, 1.1 s for the slowest tenth |
 
----
+"Typical" is the median of each set. An earlier run got 94 of the 117 right instead of 91, so expect it to vary a little. The app was tuned on some of these recordings, so your own results may be worse.
 
-<div align="center">
-  <sub>Built with <b><a href="https://github.com/stepupgaming/sveltyzer">Sveltyzer</a></b> - Accelerate your cross-platform app development</sub>
-</div>
+What it gets wrong most: small talk or a question taken as something to type or search, names that sound alike, and a change of mind that it mishears. Say "undo that" to take the last action back.
+
+## How it works
+
+While you hold the key, your voice goes into the model in small pieces, so it has already heard nearly everything when you let go. Each time you pause, it writes down what it would do. If you let go without adding anything, that answer is used at once.
+
+Next to your voice, the model knows which windows are open, the names of the buttons and links in front of you, and the last few things it did. That's how "close it" works. It reads the names through UI Automation, the same interface screen readers use, so it takes no screenshots.
+
+After acting, it listens to the same recording once more and writes the words down. If you corrected yourself halfway and the first answer missed that, the wrong action is undone and replaced.
+
+## Known problems
+
+- It mishears names it doesn't know, and some apps with unusual names.
+- It is only tested on one PC, in English.
+- Programs that run as administrator ignore its typing and clicks.
+- Windows only for now.
+
+## Credits
+
+Built with [Sveltyzer](https://sveltyzer.pages.dev), [Tauri](https://tauri.app) and [Basalt](https://github.com/stepupgaming/basalt). The ear is the front end of Qwen3-Omni with a trained adapter. The artwork was made with Ideogram 4.6.
+
+MIT licensed.

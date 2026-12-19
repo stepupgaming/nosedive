@@ -2,16 +2,10 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "native",
+      "name": "nosedive",
       "runtimeExecutable": "bun",
-      "runtimeArgs": ["run", "--cwd", "apps/native", "dev"],
+      "runtimeArgs": ["run", "dev"],
       "port": 3000
-    },
-    {
-      "name": "web",
-      "runtimeExecutable": "bun",
-      "runtimeArgs": ["run", "--cwd", "apps/web", "dev"],
-      "port": 3001
     }
   ]
 }

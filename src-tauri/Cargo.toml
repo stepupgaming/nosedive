@@ -1,0 +1,58 @@
+[package]
+name = "nosedive"
+version = "0.1.0"
+description = "Talk to your PC. It acts as you finish."
+authors = ["stepupgaming"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# not the name of the program, or the two clash on Windows
+name = "nosedive_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = ["devtools", "tray-icon"] }
+hound = "3"
+regex = "1"
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+uiautomation = "0.26"
+winreg = "0.56"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Media",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# by default Tauri runs in production mode
+# when `tauri dev` runs it is executed with `cargo run --no-default-features` if `devPath` is an URL
+default = [ "custom-protocol" ]
+# this feature is used used for production builds where `devPath` points to the filesystem
+# DO NOT remove this
+custom-protocol = [ "tauri/custom-protocol" ]
+
+# Small release binaries, as recommended in https://v2.tauri.app/concept/size/
+# Small debug info: the full kind takes several GB of disk
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

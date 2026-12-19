@@ -1,0 +1,526 @@
+//! The windows: the orb with its label, and the sheet that drawings appear on.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
+
+use crate::actions::Actions;
+use crate::draw::{Canvas, Pencil, Shape};
+use crate::engine::{Config, Engine, Settings};
+use crate::eyes::Eyes;
+use crate::keys::{drop_messages, Claim, Combo};
+use crate::listener::{Listener, Report};
+use crate::mic::{Mic, Recording, Script, Source, Talk};
+use crate::prompt::Scene;
+use crate::win;
+
+const TOP: i32 = 10;
+
+/// Starts and stops the listening, and remembers what the orb shows for a page that loads late.
+struct Control {
+  stop: Arc<AtomicBool>,
+  keys: Arc<Keys>,
+  start: Sender<()>,
+  shown: Arc<Shown>,
+  /// how wide the label is, so that clicks beside it reach what lies under the window
+  pill: AtomicU32,
+}
+
+/// The user's settings, as keys to look for.
+struct Keys {
+  config: Config,
+  now: Mutex<Settings>,
+  /// the user is choosing new keys in the settings window, so none of them do anything
+  choosing: AtomicBool,
+}
+
+impl Keys {
+  fn settings(&self) -> Settings {
+    self
+      .now
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+  }
+
+  fn combo(text: &str, fallback: &str) -> Result<Combo, String> {
+    Combo::parse(text)
+      .or_else(|| Combo::parse(fallback))
+      .ok_or_else(|| format!("{text} isn't a key"))
+  }
+
+  fn talk(&self) -> Result<Combo, String> {
+    Self::combo(&self.settings().talk_key, &Settings::default().talk_key)
+  }
+
+  fn switch(&self) -> Result<Combo, String> {
+    Self::combo(&self.settings().switch_key, &Settings::default().switch_key)
+  }
+
+  fn change(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut new = now.clone();
+    change(&mut new);
+    self.config.save(&new)?;
+    now.clone_from(&new);
+    Ok(new)
+  }
+}
+
+/// The talk key and the real microphone.
+struct Holding {
+  keys: Arc<Keys>,
+  combo: Combo,
+  ready: RefCell<Option<Mic>>,
+}
+
+impl Talk for Holding {
+  fn held(&self) -> bool {
+    self.combo.held() && !self.keys.choosing.load(Ordering::Relaxed)
+  }
+
+  fn spoiled(&self) -> bool {
+    self.combo.in_other_shortcut()
+  }
+
+  fn prepare(&self) {
+    self.ready.replace(None);
+    self.ready.replace(Mic::prepare().ok());
+  }
+
+  fn open(&self) -> Result<Box<dyn Source>, String> {
+    let ready = self.ready.take().filter(|mic| mic.start().is_ok());
+    Ok(Box::new(ready.map_or_else(Mic::open, Ok)?))
+  }
+}
+
+struct Shown {
+  keys: Arc<Keys>,
+  app: AppHandle,
+  last: Mutex<Value>,
+  level_at: Mutex<Instant>,
+}
+
+impl Shown {
+  fn set(&self, state: &str, label: &str) {
+    let v = json!({"state": state, "label": label});
+    *self.last.lock().unwrap_or_else(PoisonError::into_inner) = v.clone();
+    let _ = self.app.emit_to("orb", "orb", v);
+  }
+
+  /// The work is done: calm down, but leave the words.
+  fn rest(&self) {
+    let label = {
+      let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+      (last["state"] == "working").then(|| last["label"].as_str().unwrap_or_default().to_owned())
+    };
+    if let Some(label) = label {
+      self.set("ready", &label);
+    }
+  }
+}
+
+impl Report for Shown {
+  fn state(&self, name: &str) {
+    match name {
+      "working" => {} // `log` has the name of the step
+      "ready" => self.set(
+        "ready",
+        &format!("Hold {} and talk", self.keys.settings().talk_key),
+      ),
+      "unheard" => self.set("ready", "I heard nothing"),
+      "nothing" if !self.keys.settings().hands_free => self.set("ready", "Nothing to do"),
+      "done" => self.rest(),
+      _ => self.set("listening", "Listening"),
+    }
+  }
+
+  fn level(&self, level: f32) {
+    let mut at = self.level_at.lock().unwrap_or_else(PoisonError::into_inner);
+    if at.elapsed() >= Duration::from_millis(50) {
+      *at = Instant::now();
+      let _ = self.app.emit_to("orb", "level", level);
+    }
+  }
+
+  fn log(&self, e: Value) {
+    if cfg!(debug_assertions) {
+      eprintln!("{e}");
+    }
+    let last = |key: &str| {
+      e[key]
+        .as_array()
+        .and_then(|s| s.last())
+        .and_then(Value::as_str)
+        .map(sentence)
+    };
+    match e["event"].as_str() {
+      Some("acted") if e["undo"] == true => self.set("working", "Undo"),
+      Some("acted") => {
+        if let Some(step) = last("steps") {
+          self.set("working", &step);
+        }
+      }
+      Some("early") => self.set("working", &last("did").unwrap_or_default()),
+      Some("failed") => self.set("failed", e["msg"].as_str().unwrap_or_default()),
+      _ => {}
+    }
+  }
+}
+
+fn sentence(s: &str) -> String {
+  let mut c = s.chars();
+  c.next()
+    .map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
+}
+
+struct Sheet(AppHandle);
+
+impl Canvas for Sheet {
+  fn clear(&self) {
+    let _ = self.0.emit_to("sheet", "clear", ());
+    if let Some(w) = self.0.get_webview_window("sheet") {
+      let _ = w.hide();
+    }
+  }
+
+  fn add(&self, shape: &Shape) {
+    if let Some(w) = self.0.get_webview_window("sheet") {
+      let _ = w.show();
+    }
+    let _ = self.0.emit_to("sheet", "shape", shape);
+  }
+}
+
+#[tauri::command]
+fn shown(control: State<Control>) -> Value {
+  control
+    .shown
+    .last
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+    .clone()
+}
+
+#[tauri::command]
+fn toggle(control: State<Control>) {
+  control.toggle();
+}
+
+#[tauri::command]
+fn pill(width: u32, control: State<Control>) {
+  control.pill.store(width, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn settings(control: State<Control>) -> Settings {
+  control.keys.settings()
+}
+
+/// Waits until the user has pressed the keys they want for this.
+#[tauri::command(async)]
+fn record_key(which: &str, control: State<Control>) -> Result<Settings, String> {
+  let keys = &control.keys;
+  if keys.choosing.swap(true, Ordering::Relaxed) {
+    return Err("Already waiting for keys".into());
+  }
+  let combo = Combo::record(Duration::from_secs(10));
+  keys.choosing.store(false, Ordering::Relaxed);
+  let Some(combo) = combo else {
+    return Ok(keys.settings());
+  };
+  if let Some(problem) = combo.problem() {
+    return Err(problem.into());
+  }
+  let (other, what) = if which == "talk_key" {
+    (keys.switch()?, "turning it on or off")
+  } else {
+    (keys.talk()?, "talking")
+  };
+  if combo.overlaps(&other) {
+    return Err(format!(
+      "{} would also set off {}, which is for {what}.",
+      combo.name(),
+      other.name()
+    ));
+  }
+  let new = keys.change(|s| {
+    if which == "talk_key" {
+      s.talk_key = combo.name()
+    } else {
+      s.switch_key = combo.name()
+    }
+  })?;
+  control.restart();
+  Ok(new)
+}
+
+#[tauri::command(async)]
+fn hands_free(on: bool, control: State<Control>) -> Result<Settings, String> {
+  let new = control.keys.change(|s| s.hands_free = on)?;
+  control.restart();
+  Ok(new)
+}
+
+#[tauri::command]
+fn show_settings(app: AppHandle) {
+  open_settings(&app);
+}
+
+fn open_settings(app: &AppHandle) {
+  if let Some(w) = app.get_webview_window("settings") {
+    let _ = w.show();
+    let _ = w.set_focus();
+  }
+}
+
+impl Control {
+  fn toggle(&self) {
+    if self.stop.swap(true, Ordering::Relaxed) {
+      let _ = self.start.send(());
+    }
+  }
+
+  /// Begin again with the new settings, if it was on.
+  fn restart(&self) {
+    if !self.stop.swap(true, Ordering::Relaxed) {
+      let _ = self.start.send(());
+    }
+  }
+
+  fn stop(&self) {
+    self.stop.store(true, Ordering::Relaxed);
+  }
+}
+
+/// For demos: the WAV file that NOSEDIVE_SOUND names plays in place of the microphone, and NOSEDIVE_HOLDS says when the
+/// talk key is held, in seconds ("1.5-4, 9-11").
+fn script() -> Result<Option<Script>, String> {
+  let Ok(file) = std::env::var("NOSEDIVE_SOUND") else {
+    return Ok(None);
+  };
+  let holds = std::env::var("NOSEDIVE_HOLDS").unwrap_or_default();
+  let holds = if holds.is_empty() {
+    Vec::new()
+  } else {
+    Script::parse(&holds).ok_or("NOSEDIVE_HOLDS isn't readable")?
+  };
+  Ok(Some(Script {
+    recording: Recording::new(Recording::load(&file)?),
+    holds,
+  }))
+}
+
+/// Listens until it is stopped.
+fn listen(l: &mut Listener, keys: &Arc<Keys>) -> Result<(), String> {
+  l.warm()?;
+  let script = script()?;
+  if keys.settings().hands_free {
+    match script {
+      Some(mut s) => l.run_free(&mut s.recording),
+      None => l.run_free(&mut Mic::open()?),
+    }
+  } else {
+    match script {
+      Some(s) => l.run_held(&s),
+      None => l.run_held(&Holding {
+        keys: keys.clone(),
+        combo: keys.talk()?,
+        ready: RefCell::default(),
+      }),
+    }
+  }
+}
+
+/// Loads Qwen4 once, then listens whenever it is switched on.
+fn work(shown: &Arc<Shown>, stop: &Arc<AtomicBool>, start: &Receiver<()>) -> Result<(), String> {
+  shown.set("loading", "Loading Qwen4");
+  let engine = Arc::new(Engine::start(&shown.keys.config)?);
+  let pencil = Pencil::new(
+    engine.clone(),
+    Arc::new(Sheet(shown.app.clone())),
+    shown.clone(),
+  );
+  let actions = Actions::start(shown.clone(), Some(Box::new(pencil)))?;
+  let eyes = Eyes::open();
+  loop {
+    while start.try_recv().is_ok() {}
+    stop.store(false, Ordering::Relaxed);
+    shown.set("loading", "Starting");
+    let scene = || Scene {
+      windows: win::open()
+        .into_iter()
+        .take(12)
+        .map(|(_, name)| name)
+        .collect(),
+      names: eyes.names(),
+      recent: Vec::new(),
+    };
+    let mut l = Listener::new(
+      &engine,
+      &actions,
+      shown.clone(),
+      stop.clone(),
+      Box::new(scene),
+    );
+    let heard = listen(&mut l, &shown.keys);
+    stop.store(true, Ordering::Relaxed);
+    match heard {
+      Ok(()) => shown.set("stopped", "Stopped"),
+      Err(e) => shown.set("failed", &e),
+    }
+    if start.recv().is_err() {
+      return Ok(());
+    }
+  }
+}
+
+/// Lets clicks through beside the orb, and watches for Esc pressed twice (stop) and the user's key for on and off.
+/// Both hotkeys are claimed here, as long as they are what the settings say.
+fn watch(app: &AppHandle, orb: &WebviewWindow) {
+  let (mut through, mut escape, mut escaped, mut switched) = (false, false, None::<Instant>, false);
+  let mut claims: Option<(Combo, Combo, [Claim; 2])> = None;
+  loop {
+    std::thread::sleep(Duration::from_millis(25));
+    let control = app.state::<Control>();
+    drop_messages();
+    if let (Ok(talk), Ok(switch)) = (control.keys.talk(), control.keys.switch()) {
+      let choosing = control.keys.choosing.load(Ordering::Relaxed);
+      if choosing {
+        claims = None;
+      } else if claims
+        .as_ref()
+        .is_none_or(|(t, s, _)| *t != talk || *s != switch)
+      {
+        drop(claims.take()); // let go of the old ones first
+        let both = [Claim::new(1, &talk), Claim::new(2, &switch)];
+        claims = Some((talk, switch.clone(), both));
+      }
+      let down = switch.held() && !choosing;
+      if down && !switched {
+        control.toggle();
+      }
+      switched = down;
+    }
+    let down = win::escape_down();
+    if down && !escape {
+      if escaped.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        control.stop();
+      }
+      escaped = Some(Instant::now());
+    }
+    escape = down;
+    let (Ok(p), Ok(at), Ok(size), Ok(scale)) = (
+      app.cursor_position(),
+      orb.outer_position(),
+      orb.outer_size(),
+      orb.scale_factor(),
+    ) else {
+      continue;
+    };
+    let x = (p.x - f64::from(at.x) - f64::from(size.width) / 2.0) / scale;
+    let y = (p.y - f64::from(at.y)) / scale;
+    let pill = f64::from(control.pill.load(Ordering::Relaxed)) / 2.0;
+    let over = x.hypot(y - 42.0) < 37.0 || (x.abs() < pill && (76.0..112.0).contains(&y));
+    if through == over {
+      through = !over;
+      let _ = orb.set_ignore_cursor_events(through);
+    }
+  }
+}
+
+fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+  let window = |name: &str| {
+    app
+      .get_webview_window(name)
+      .ok_or(format!("no {name} window"))
+  };
+  let (orb, sheet) = (window("orb")?, window("sheet")?);
+  if let Some(screen) = orb.primary_monitor()? {
+    let x = screen.position().x + (screen.size().width as i32 - orb.outer_size()?.width as i32) / 2;
+    orb.set_position(PhysicalPosition::new(x, screen.position().y + TOP))?;
+    sheet.set_position(*screen.position())?;
+    sheet.set_size(*screen.size())?;
+  }
+  sheet.set_ignore_cursor_events(true)?;
+  orb.show()?;
+
+  let (start, started) = channel();
+  let stop = Arc::new(AtomicBool::new(false));
+  let last = Mutex::new(json!({"state": "loading", "label": "Loading"}));
+  let config = Config::find()?;
+  let now = Mutex::new(config.settings.clone());
+  let keys = Arc::new(Keys {
+    config,
+    now,
+    choosing: AtomicBool::new(false),
+  });
+  let shown = Arc::new(Shown {
+    keys: keys.clone(),
+    app: app.clone(),
+    last,
+    level_at: Mutex::new(Instant::now()),
+  });
+  app.manage(Control {
+    stop: stop.clone(),
+    keys,
+    start,
+    shown: shown.clone(),
+    pill: AtomicU32::new(0),
+  });
+  std::thread::spawn(move || {
+    if let Err(e) = work(&shown, &stop, &started) {
+      shown.set("failed", &e);
+    }
+  });
+
+  let toggle = MenuItem::with_id(app, "toggle", "Turn on or off", true, None::<&str>)?;
+  let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+  let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+  let mut tray = TrayIconBuilder::new()
+    .tooltip("Nosedive")
+    .menu(&Menu::with_items(app, &[&toggle, &settings, &quit])?);
+  if let Some(icon) = app.default_window_icon() {
+    tray = tray.icon(icon.clone());
+  }
+  tray
+    .on_menu_event(|app, e| match e.id.as_ref() {
+      "quit" => app.exit(0),
+      "settings" => open_settings(app),
+      _ => app.state::<Control>().toggle(),
+    })
+    .build(app)?;
+
+  let app = app.clone();
+  std::thread::spawn(move || watch(&app, &orb));
+  Ok(())
+}
+
+pub fn run() {
+  tauri::Builder::default()
+    .invoke_handler(tauri::generate_handler![
+      shown,
+      toggle,
+      pill,
+      settings,
+      record_key,
+      hands_free,
+      show_settings
+    ])
+    .on_window_event(|window, e| {
+      if let WindowEvent::CloseRequested { api, .. } = e {
+        api.prevent_close(); // the settings can be opened again
+        let _ = window.hide();
+      }
+    })
+    .setup(|app| setup(app.handle()))
+    .run(tauri::generate_context!())
+    .expect("the window system works");
+}

@@ -1,0 +1,5 @@
+{
+  "basalt": "C:/basalt/bin/basalt.exe",
+  "model": "C:/Models/Qwen4-35B-A3B-Hears-NVFP4.basalt",
+  "port": 8137
+}

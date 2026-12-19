@@ -1,6 +1,11 @@
 {
-  "extends": "@workspace/typescript-config/base.json",
+  "extends": "$app/tsconfig",
   "compilerOptions": {
-    "strictNullChecks": true
-  }
+    "strict": true,
+    "allowJs": true,
+    "checkJs": false,
+    "skipLibCheck": true,
+    "resolveJsonModule": true
+  },
+  "include": ["src", "vite.config.ts"]
 }

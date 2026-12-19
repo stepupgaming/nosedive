@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "what the orb and the sheet may do",
+  "windows": ["orb", "sheet"],
+  "permissions": ["core:event:default", "core:window:allow-start-dragging"]
+}
