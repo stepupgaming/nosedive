@@ -737,6 +737,12 @@ impl Worker {
     let window = new_window(&made, &before, stop);
     if let Some(w) = window.filter(|w| !before.contains(w)) {
       win::bring_home(w);
+      // only over a window that Nosedive opened itself
+      let exe = win::exe(w);
+      let mut mine = self.made.keys().copied().filter(|&m| before.contains(&m));
+      if let Some(under) = mine.find(|&m| win::exe(m) == exe) {
+        win::line_up(w, under);
+      }
       win::bring(w);
       self.fresh.insert(w);
       self.made.insert(w, made);

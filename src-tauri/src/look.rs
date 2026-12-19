@@ -30,6 +30,8 @@ pub struct Mark {
 
 #[derive(Debug, PartialEq)]
 enum Line {
+  /// the names of what was compared
+  Read(Vec<String>),
   Circle(Mark),
   Click(f32, f32),
   Say(String),
@@ -141,12 +143,15 @@ impl Looker {
     let (p, _) = self.picture()?;
     let mut found = Found::default();
     let mut read = 0;
+    let mut items: Vec<String> = Vec::new();
     let mut take = |text: &str, whole: bool| {
       let text = text.replace("say\n", "say "); // now and then the answer comes a line late
       let lines: Vec<&str> = text.lines().collect();
       let ready = lines.len() - usize::from(!whole && !text.ends_with('\n') && !lines.is_empty());
       for line in lines.iter().take(ready).skip(read) {
         match parse(line) {
+          Some(Line::Read(names)) => items = names,
+          Some(Line::Circle(m)) if stray(&m.label, &items, found.said.as_deref()) => {}
           Some(Line::Circle(m)) => {
             self.canvas.mark(p.area, &m);
             found.marks += 1;
@@ -209,9 +214,32 @@ fn parse(line: &str) -> Option<Line> {
       })
     }
     "click" if numbers.len() >= 2 => Some(Line::Click(numbers[0], numbers[1])),
+    "read" => Some(Line::Read(rest.split(',').filter_map(item).collect())),
     "say" => Some(Line::Say(rest.trim().to_owned())),
     _ => None,
   }
+}
+
+/// The name in "Sat 57°/41°": the words before the first one with a digit in it.
+fn item(pair: &str) -> Option<String> {
+  let name: Vec<&str> = pair
+    .split_whitespace()
+    .take_while(|w| !w.contains(|c: char| c.is_ascii_digit()))
+    .collect();
+  (!name.is_empty()).then(|| name.join(" ").to_lowercase())
+}
+
+/// Is this circle around one of the things compared, though the answer names others? Qwen4 now and then adds one.
+fn stray(label: &str, items: &[String], said: Option<&str>) -> bool {
+  let (label, Some(said)) = (label.to_lowercase(), said.map(str::to_lowercase)) else {
+    return false;
+  };
+  let in_answer = |i: &&String| said.contains(i.as_str());
+  items.iter().any(|i| in_answer(&i))
+    && items
+      .iter()
+      .find(|i| label.starts_with(i.as_str()))
+      .is_some_and(|i| !in_answer(&i))
 }
 
 const ACROSS: usize = 64;
@@ -259,6 +287,20 @@ fn png(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn drops_a_circle_the_answer_does_not_name() {
+    let Some(Line::Read(items)) = parse("read Sun 49°/34°, Thu 54, Sat 57, Dell XPS $978") else {
+      panic!("not read");
+    };
+    assert_eq!(items, ["sun", "thu", "sat", "dell xps"]);
+    let said = Some("Saturday is the warmest day.");
+    assert!(stray("Thursday", &items, said));
+    assert!(!stray("Saturday", &items, said));
+    assert!(!stray("warmest day", &items, said));
+    assert!(!stray("Thursday", &items, Some("It is 57 degrees.")));
+    assert!(!stray("Thursday", &items, None));
+  }
 
   #[test]
   fn reads_marks_answers_and_places() {

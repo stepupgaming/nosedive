@@ -458,6 +458,30 @@ pub fn bring_home(w: Id) {
   }
 }
 
+/// Browsers put each new window a few dots off the last one, which looks untidy. This lines `w` up exactly over `under`
+/// when it came up that close to it. Anywhere else, it stays.
+pub fn line_up(w: Id, under: Id) {
+  const CLOSE: i32 = 60;
+  if maximised(w) || maximised(under) || !shown(under) {
+    return;
+  }
+  let (mut a, mut b) = (RECT::default(), RECT::default());
+  // SAFETY: both handles belong to windows, and each RECT outlives the call that fills it.
+  if unsafe { GetWindowRect(hwnd(w), &mut a).and_then(|()| GetWindowRect(hwnd(under), &mut b)) }
+    .is_err()
+  {
+    return;
+  }
+  let (a, b) = (Area::from(a), Area::from(b));
+  let off = (a.left - b.left).abs().max((a.top - b.top).abs());
+  if off == 0 || off > CLOSE {
+    return;
+  }
+  let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+  // SAFETY: only moves the window; nothing is borrowed.
+  let _ = unsafe { SetWindowPos(hwnd(w), None, b.left, b.top, b.width(), b.height(), flags) };
+}
+
 /// A picture of part of the desktop, scaled to `w` by `h`: red, green and blue for each dot.
 pub fn picture(a: Area, w: u32, h: u32) -> Option<Vec<u8>> {
   let mut bgra = vec![0u8; (w * h * 4) as usize];

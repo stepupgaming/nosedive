@@ -128,11 +128,14 @@ impl Screen {
   pub fn text_box(&self) -> Option<TextBox> {
     let e = self.0.get_focused_element().ok()?;
     let kind = e.get_control_type().ok()?;
-    if !matches!(kind, ControlType::Edit | ControlType::Document) || e.is_password().unwrap_or(true)
+    if !matches!(
+      kind,
+      ControlType::Edit | ControlType::Document | ControlType::ComboBox
+    ) || e.is_password().unwrap_or(true)
     {
       return None;
     }
-    // a web page is also a "document", but a read-only one
+    // a web page is also a "document", but a read-only one. A search box with suggestions is a "combo box"
     let writable = match e.get_pattern::<UIValuePattern>() {
       Ok(v) => !v.is_readonly().unwrap_or(true),
       Err(_) => kind == ControlType::Edit,

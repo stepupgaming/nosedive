@@ -188,7 +188,7 @@ impl Report for Shown {
         .as_array()
         .and_then(|s| s.last())
         .and_then(Value::as_str)
-        .map(sentence)
+        .map(plain)
     };
     match e["event"].as_str() {
       Some("acted") if e["undo"] == true => self.set("working", "Undo"),
@@ -210,6 +210,16 @@ impl Report for Shown {
 fn now() -> String {
   let since = SystemTime::now().duration_since(UNIX_EPOCH);
   format!("{:.3}", since.unwrap_or_default().as_secs_f64())
+}
+
+/// A step as a person would say it: "web ebay.com" is "Open ebay.com".
+fn plain(step: &str) -> String {
+  match step.split_once(' ') {
+    Some(("web", address)) => format!("Open {address}"),
+    Some(("search", words)) => format!("Search for {words}"),
+    Some(("type", text)) => format!("Type “{text}”"),
+    _ => sentence(step),
+  }
 }
 
 fn sentence(s: &str) -> String {
