@@ -10,7 +10,7 @@ use uiautomation::variants::Variant;
 use uiautomation::{Result, UIAutomation, UIElement};
 
 use crate::win::{self, squash, Id};
-use crate::words::ratio;
+use crate::words::{near, ratio, ON_SCREEN};
 
 const CLICKABLE: [ControlType; 13] = [
   ControlType::Button,
@@ -230,7 +230,7 @@ pub fn click(e: &UIElement) -> Result<()> {
 }
 
 /// The thing meant by a name: the first of the best matches.
-pub fn find<T>(name: &str, things: Vec<(String, T)>) -> Option<(String, T)> {
+pub fn find<T>(name: &str, mut things: Vec<(String, T)>) -> Option<(String, T)> {
   let q = squash(name);
   if q.is_empty() {
     return None;
@@ -247,12 +247,16 @@ pub fn find<T>(name: &str, things: Vec<(String, T)>) -> Option<(String, T)> {
       u8::from(ratio(&q, &n) >= 0.8)
     }
   };
-  let best = things
-    .into_iter()
-    .map(|t| (score(&t.0), t))
+  // of equals the first
+  let best = (0..things.len())
     .rev()
-    .max_by_key(|s| s.0)?;
-  (best.0 > 0).then_some(best.1)
+    .max_by_key(|&i| score(&things[i].0))?;
+  let found = if score(&things[best].0) > 0 {
+    best
+  } else {
+    near(name, things.iter().map(|t| t.0.as_str()), ON_SCREEN)? // misheard
+  };
+  Some(things.swap_remove(found))
 }
 
 /// One line, without the sign that separates names in the model's list.

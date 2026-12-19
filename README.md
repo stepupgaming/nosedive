@@ -84,7 +84,7 @@ What it gets wrong most: names that sound alike, and a change of mind that it mi
 
 While you hold the key, your voice goes into the model in small pieces, so it has already heard nearly everything when you let go. Each time you pause, it writes down the words it heard and what it would do. If you let go without adding anything, that answer is used at once.
 
-Next to your voice, the model knows which windows are open, the names of the buttons and links in front of you, and the last few things it did. That's how "close it" works. It gets the names through UI Automation, the same interface screen readers use.
+Next to your voice, the model knows which windows are open, the names of the buttons and links in front of you, and the last few things it did. That's how "close it" works. It gets the names through UI Automation, the same interface screen readers use. If it mishears one, such as "Martha" when the list says "Maria", it takes the name that sounds closest, as long as only one comes close.
 
 If the words hold a change of mind, such as "no, wait", it reads them once more before it decides what to do.
 

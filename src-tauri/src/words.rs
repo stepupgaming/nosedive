@@ -126,6 +126,89 @@ pub fn ratio(a: &str, b: &str) -> f64 {
   2.0 * matching(&a, &b) as f64 / (a.len() + b.len()) as f64
 }
 
+/// How a name sounds, roughly: letters that are easily confused by ear become one, and vowels after the first go.
+fn sound(name: &str) -> String {
+  let mut t = name.to_lowercase();
+  for (from, to) in [
+    ("ph", "f"),
+    ("th", "t"),
+    ("ck", "k"),
+    ("wh", "w"),
+    ("kn", "n"),
+    ("qu", "k"),
+    ("x", "ks"),
+  ] {
+    t = t.replace(from, to);
+  }
+  let mut out = String::new();
+  for c in t.chars() {
+    let c = match c {
+      'a' | 'e' | 'i' | 'o' | 'u' | 'y' => 'a',
+      'b' | 'p' => 'p',
+      'd' | 't' => 't',
+      'c' | 'g' | 'k' | 'q' => 'k',
+      's' | 'z' | 'j' => 's',
+      'v' | 'f' => 'f',
+      'm' | 'n' => 'n',
+      'h' | 'w' => continue,
+      c if c.is_alphanumeric() => c,
+      _ => continue,
+    };
+    if !out.ends_with(c) && (c != 'a' || out.is_empty()) {
+      out.push(c);
+    }
+  }
+  out
+}
+
+/// How near a misheard name must be to one that is on the screen now.
+pub const ON_SCREEN: f64 = 0.68;
+
+/// The name that was probably meant by one that is nowhere: "Martha" when only "Maria" is on screen. It has to sound alike,
+/// begin the same, and be clearly nearer than any other name; two that are about as near give nothing. `least` is how near,
+/// 0 to 1: lower when the name is sure to be in the list.
+pub fn near<'a>(said: &str, names: impl IntoIterator<Item = &'a str>, least: f64) -> Option<usize> {
+  let split = |t: &str| -> Vec<String> {
+    let t = t.to_lowercase();
+    WORD.find_iter(&t).map(|m| m.as_str().to_owned()).collect()
+  };
+  let q = split(said);
+  let whole = q.concat();
+  if whole.len() < 4 {
+    return None;
+  }
+  let alike = |part: &[String]| {
+    let n = part.concat();
+    let (a, b) = (sound(&whole), sound(&n));
+    let same_start = a.chars().next() == b.chars().next();
+    // numbers are never near one another: "invoice 12" isn't "invoice 13"
+    let digits = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
+    if !same_start || n.len() < 3 || digits(&whole) != digits(&n) {
+      return 0.0;
+    }
+    f64::midpoint(ratio(&whole, &n), ratio(&a, &b))
+  };
+  // the whole name, or as many words of it as were said, one more or one less
+  let best = |name: &str| {
+    let words = split(name);
+    let sizes = [q.len() - 1, q.len(), q.len() + 1];
+    let parts = sizes
+      .into_iter()
+      .filter(|n| *n > 0)
+      .flat_map(|n| words.windows(n));
+    parts.map(alike).fold(alike(&words), f64::max)
+  };
+  let mut scores: Vec<(f64, usize, String)> = names
+    .into_iter()
+    .enumerate()
+    .map(|(i, n)| (best(n), i, n.to_lowercase()))
+    .collect();
+  scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+  let first = scores.first()?;
+  let next = scores.iter().find(|s| s.2 != first.2).map_or(0.0, |s| s.0);
+  (first.0 >= least && first.0 - next >= 0.1).then_some(first.1)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -165,6 +248,23 @@ mod tests {
       mend("Search for pizza. No Thai food."),
       "Search for pizza. no, Thai food."
     );
+  }
+
+  #[test]
+  fn finds_the_name_that_was_meant() {
+    let pick =
+      |said, names: &[&'static str]| near(said, names.iter().copied(), ON_SCREEN).map(|i| names[i]);
+    let people = ["Maria", "Inbox", "Send", "Thomas Weber", "Calendar"];
+    assert_eq!(pick("Martha", &people), Some("Maria"));
+    assert_eq!(pick("Tomas Webber", &people), Some("Thomas Weber"));
+    assert_eq!(
+      pick("Cubby base", &["KubeBase", "Notepad"]),
+      Some("KubeBase")
+    );
+    assert_eq!(pick("Settings", &people), None);
+    assert_eq!(pick("Print", &["Paint", "Point"]), None); // either could be meant
+    assert_eq!(pick("invoice 12", &["Invoice 13"]), None);
+    assert_eq!(pick("Play", &["Display", "Pause"]), None);
   }
 
   #[test]

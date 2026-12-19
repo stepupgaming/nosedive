@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::words::ratio;
+use crate::words::{near, ratio, ON_SCREEN};
 
 pub static BROWSERS: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
   HashMap::from([
@@ -196,6 +196,10 @@ pub fn find<'a>(name: &str, open: &'a [(Id, String)], least: u8) -> Option<&'a (
     .map(|w| (score(w), w))
     .rev()
     .max_by_key(|s| s.0)?;
+  if best.0 == 0 && least < 2 {
+    return near(&n, open.iter().map(|w| w.1.as_str()), ON_SCREEN).map(|i| &open[i]);
+    // misheard
+  }
   (best.0 >= least).then_some(best.1)
 }
 

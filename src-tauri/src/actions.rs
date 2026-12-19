@@ -39,7 +39,7 @@ use crate::listener::Report;
 use crate::look::Looker;
 use crate::screen::{self, Screen, TextBox};
 use crate::win::{self, squash, Id, Place, BROWSERS};
-use crate::words::{ratio, same};
+use crate::words::{self, ratio, same};
 
 const VERBS: [&str; 20] = [
   "open", "web", "search", "type", "draw", "close", "show", "left", "right", "maximize",
@@ -667,7 +667,12 @@ impl Worker {
         .iter()
         .map(|(k, a)| (ratio(&q, k), a))
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
-      (near.0 >= 0.85).then_some(near.1)
+      (near.0 >= 0.85).then_some(near.1).or_else(|| {
+        let mut apps: Vec<&App> = self.apps.values().collect();
+        apps.sort_by(|a, b| a.name.cmp(&b.name));
+        words::near(&n, apps.iter().map(|a| a.name.as_str()), 0.88).map(|i| apps[i])
+        // misheard
+      })
     })
   }
 
